@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HVAC Chilled Water SCADA — Login</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%230891b2'/%3E%3Cpath d='M24 7 38 12v10c0 9-6 16-14 20C16 38 10 31 10 22V12Z' fill='none' stroke='white' stroke-width='3' stroke-linejoin='round'/%3E%3Crect x='18' y='23' width='12' height='10' rx='2' fill='white'/%3E%3Cpath d='M20.500 23v-3.500a3.500 3.500 0 0 1 7 0V23' fill='none' stroke='white' stroke-width='2.500' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/tailwind.css">
+  <style>
+    html { font-size: clamp(15px, 0.8334vw, 26px); }
+
+    /* ---- Animated chilled-water loop behind the card ---- */
+    .bg-grid {
+      background-image:
+        linear-gradient(rgba(56,189,248,.05) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(56,189,248,.05) 1px, transparent 1px);
+      background-size: 48px 48px;
+      mask-image: radial-gradient(ellipse at center, #000 30%, transparent 75%);
+      -webkit-mask-image: radial-gradient(ellipse at center, #000 30%, transparent 75%);
+    }
+    .pipe { fill: none; stroke-width: 4; stroke-linecap: round; stroke-dasharray: 14 12; animation: flow 1.6s linear infinite; opacity: .55; }
+    .pipe-chw { stroke: #38bdf8; }
+    .pipe-cw  { stroke: #34d399; animation-duration: 2.2s; }
+    .pipe-slow { animation-duration: 3s; }
+    @keyframes flow { to { stroke-dashoffset: -26; } }
+    .fan { transform-box: fill-box; transform-origin: center; animation: spin 2.4s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .flake { position: absolute; width: 4px; height: 4px; border-radius: 9999px; background: rgba(186,230,253,.55); animation: rise linear infinite; }
+    @keyframes rise { from { transform: translateY(105vh); opacity: 0; } 10% { opacity: 1; } to { transform: translateY(-10vh); opacity: 0; } }
+
+    /* ---- Card ---- */
+    .card-wrap { position: relative; }
+    .card-glow {
+      position: absolute; inset: -1px; border-radius: 1rem; pointer-events: none; opacity: 0; transition: opacity .3s;
+      background: radial-gradient(420px circle at var(--mx, 50%) var(--my, 50%), rgba(34,211,238,.35), transparent 45%);
+    }
+    .card-wrap:hover .card-glow, .card-wrap:focus-within .card-glow { opacity: 1; }
+    .card-body { position: relative; border-radius: 1rem; background: rgba(15,23,42,.92); backdrop-filter: blur(8px); }
+
+    @keyframes shake { 10%, 90% { transform: translateX(-2px); } 20%, 80% { transform: translateX(4px); } 30%, 50%, 70% { transform: translateX(-7px); } 40%, 60% { transform: translateX(7px); } }
+    .shake { animation: shake .5s cubic-bezier(.36,.07,.19,.97); }
+    @keyframes pop-in { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
+    .pop-in { animation: pop-in .5s ease-out both; }
+
+    /* ---- Login mark: padlock in a shield. The shackle lifts when access is granted. ---- */
+    .logo-mark { transition: box-shadow .4s, background-color .4s; }
+    .logo-mark #lockShackle { transition: transform .45s cubic-bezier(.34,1.56,.64,1); }
+    .logo-mark .keyhole { transition: fill .3s; }
+    .logo-mark .shield { transition: stroke .3s, fill .3s; }
+    .logo-mark.unlocked { box-shadow: 0 0 0 4px rgba(16,185,129,.35), 0 10px 25px rgba(16,185,129,.35); }
+    .logo-mark.unlocked #lockShackle { transform: translateY(-4.5px); }
+    .logo-mark.unlocked .keyhole { fill: #059669; }
+    .logo-mark.unlocked .shield { stroke: #a7f3d0; fill: rgba(16,185,129,.28); }
+    .logo-mark.denied { box-shadow: 0 0 0 4px rgba(239,68,68,.4); }
+    .logo-mark.denied .shield { stroke: #fecaca; fill: rgba(239,68,68,.3); }
+    .logo-mark.denied #lockShackle { animation: jiggle .5s ease-in-out; }
+    .logo-mark.denied .keyhole { fill: #dc2626; }
+    @keyframes jiggle { 0%,100% { transform: translateX(0); } 20% { transform: translateX(-1.6px); } 40% { transform: translateX(1.6px); } 60% { transform: translateX(-1.2px); } 80% { transform: translateX(1.2px); } }
+    .field:focus-within .field-icon { color: #22d3ee; }
+    .field input::placeholder { color: #475569; }
+    .spinner { width: 1.05rem; height: 1.05rem; border-radius: 9999px; border: 2px solid rgba(255,255,255,.35); border-top-color: #fff; animation: spin 0.7s linear infinite; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .pipe, .fan, .flake, .pop-in, .shake, .logo-mark #lockShackle { animation: none !important; }
+    }
+  </style>
+</head>
+<body class="min-h-screen bg-slate-950 text-slate-200 antialiased overflow-x-hidden">
+
+  <!-- Background scene -->
+  <div class="fixed inset-0 pointer-events-none" aria-hidden="true">
+    <div class="absolute inset-0 bg-gradient-to-br from-slate-950 via-slate-900 to-cyan-950/40"></div>
+    <div class="absolute inset-0 bg-grid"></div>
+    <svg class="absolute inset-0 w-full h-full" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMid slice">
+      <path class="pipe pipe-cw"  d="M-20 150 H300 V90 H700 V200 H1220"/>
+      <path class="pipe pipe-cw pipe-slow" d="M-20 210 H240 V300 H520"/>
+      <path class="pipe pipe-chw" d="M1220 640 H900 V720 H500 V620 H-20"/>
+      <path class="pipe pipe-chw pipe-slow" d="M1220 560 H980 V470 H760"/>
+      <g transform="translate(150 620)" opacity=".35">
+        <circle r="34" fill="none" stroke="#38bdf8" stroke-width="2"/>
+        <g class="fan"><path d="M0 -28 Q14 -12 0 0 Q-14 -12 0 -28" fill="#38bdf8"/><path d="M28 0 Q12 14 0 0 Q12 -14 28 0" fill="#38bdf8"/><path d="M0 28 Q-14 12 0 0 Q14 12 0 28" fill="#38bdf8"/><path d="M-28 0 Q-12 -14 0 0 Q-12 14 -28 0" fill="#38bdf8"/></g>
+      </g>
+      <g transform="translate(1060 130)" opacity=".3">
+        <circle r="34" fill="none" stroke="#34d399" stroke-width="2"/>
+        <g class="fan" style="animation-duration:3.4s"><path d="M0 -28 Q14 -12 0 0 Q-14 -12 0 -28" fill="#34d399"/><path d="M28 0 Q12 14 0 0 Q12 -14 28 0" fill="#34d399"/><path d="M0 28 Q-14 12 0 0 Q14 12 0 28" fill="#34d399"/><path d="M-28 0 Q-12 -14 0 0 Q-12 14 -28 0" fill="#34d399"/></g>
+      </g>
+    </svg>
+    <div id="flakes"></div>
+  </div>
+
+  <!-- Top status strip -->
+  <div class="relative z-10 flex items-center justify-between px-5 py-3 text-xs text-slate-400">
+    <div class="flex items-center gap-2">
+      <span id="gwDot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+      <span id="gwText">Checking gateway…</span>
+    </div>
+    <div id="clock" class="font-mono tabular-nums">--:--:--</div>
+  </div>
+
+  <main class="relative z-10 flex items-center justify-center px-5 pb-10" style="min-height: calc(100vh - 3rem)">
+    <div id="cardWrap" class="card-wrap w-full max-w-md pop-in">
+      <div class="card-glow"></div>
+      <section class="card-body border border-slate-700/80 shadow-2xl shadow-black/50 overflow-hidden">
+
+        <header class="border-b border-slate-800 px-8 pt-8 pb-6">
+          <div class="mb-4 flex items-center gap-4">
+            <div id="logoMark" class="logo-mark relative flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-600 to-cyan-500 shadow-lg shadow-cyan-500/25" aria-hidden="true">
+              <svg viewBox="0 0 48 48" class="h-10 w-10" fill="none">
+                <path class="shield" d="M24 5 40 11v11c0 10-6.500 17.500-16 21.500C14.500 39.500 8 32 8 22V11L24 5Z" fill="rgba(255,255,255,.14)" stroke="#fff" stroke-width="2.200" stroke-linejoin="round"/>
+                <path id="lockShackle" d="M19.500 23.500V20a4.500 4.500 0 0 1 9 0v3.500" stroke="#fff" stroke-width="2.600" stroke-linecap="round"/>
+                <rect x="16" y="23" width="16" height="12" rx="2.800" fill="#fff"/>
+                <circle class="keyhole" cx="24" cy="28" r="1.900" fill="#0e7490"/>
+                <path class="keyhole" d="M24 29.200v3" stroke="#0e7490" stroke-width="1.900" stroke-linecap="round"/>
+              </svg>
+              <span class="absolute -right-1 -top-1 h-3 w-3 rounded-full bg-emerald-400 ring-2 ring-slate-900 animate-pulse"></span>
+            </div>
+            <div>
+              <div class="uppercase tracking-[0.25em] font-semibold" style="font-size:.8125rem;color:#cbd5e1">Siemens Automation</div>
+              <h1 class="text-xl font-bold leading-tight text-slate-100">HVAC Chilled Water SCADA</h1>
+            </div>
+          </div>
+          <p class="text-sm text-slate-400">Operator Authentication</p>
+        </header>
+
+        <form id="loginForm" class="space-y-5 p-8" novalidate>
+          <div class="field">
+            <label for="username" class="mb-2 block text-sm font-medium text-slate-400">Username</label>
+            <div class="relative">
+              <svg class="field-icon pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500 transition-colors" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+              <input id="username" name="username" type="text" autocomplete="username" required autofocus spellcheck="false" autocapitalize="none" placeholder="Enter your username"
+                class="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-10 pr-3 text-slate-100 outline-none transition focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/20">
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="mb-2 flex items-center justify-between">
+              <label for="password" class="block text-sm font-medium text-slate-400">Password</label>
+              <span id="capsWarn" class="hidden items-center gap-1 text-xs font-semibold text-amber-400">
+                <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/><path d="M8 22h8"/></svg>
+                Caps Lock is on
+              </span>
+            </div>
+            <div class="relative">
+              <svg class="field-icon pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500 transition-colors" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="Enter your password"
+                class="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-10 pr-11 text-slate-100 outline-none transition focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/20">
+              <button id="togglePassword" type="button" aria-label="Show password" aria-pressed="false"
+                class="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-800 hover:text-slate-200">
+                <svg id="eyeOpen" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+                <svg id="eyeShut" class="hidden h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 19c-6.5 0-10-7-10-7a18.5 18.5 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c6.5 0 10 7 10 7a18.5 18.5 0 0 1-2.16 3.19M14.12 14.12a3 3 0 1 1-4.24-4.24M1 1l22 22"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between">
+            <label class="flex cursor-pointer select-none items-center gap-2 text-sm text-slate-400">
+              <input id="remember" type="checkbox" class="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-cyan-500">
+              Remember my username
+            </label>
+            <button type="button" id="forgotPasswordLink" class="text-sm font-medium text-cyan-400 hover:text-cyan-300 transition">
+              Forgot password?
+            </button>
+          </div>
+
+          <div id="loginError" role="alert" aria-live="assertive" class="hidden items-start gap-2 rounded-lg border border-red-800 bg-red-950/40 px-3 py-2 text-sm text-red-300">
+            <svg class="mt-0.5 h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg>
+            <span id="loginErrorText"></span>
+          </div>
+
+          <button id="loginButton" type="submit"
+            class="flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-cyan-600 to-blue-600 px-4 py-2.5 font-semibold text-white shadow-lg shadow-cyan-900/30 transition hover:from-cyan-500 hover:to-blue-500 active:scale-[.99] disabled:cursor-not-allowed disabled:opacity-70">
+            <span id="loginButtonLabel">Login</span>
+          </button>
+        </form>
+
+        <footer class="border-t border-slate-800 px-8 py-4 text-xs">
+          <div class="grid grid-cols-2 gap-3">
+            <div><div class="uppercase text-slate-600">Controller</div><div class="text-slate-400">Siemens S7-1500</div></div>
+            <div><div class="uppercase text-slate-600">Protocol</div><div class="text-slate-400">OPC UA</div></div>
+          </div>
+        </footer>
+      </section>
+    </div>
+  </main>
+
+  <!-- Forgot-password modal: username + email only. Submitting creates an
+       in-app notification for the developers (and for admins, when the
+       requester is below admin) - no email is sent by this app; the "email"
+       here is just how they reach the person back once the request is resolved. Developer accounts are refused by the server
+       (they cannot be reset through this form). -->
+  <dialog id="forgotDialog" class="rounded-xl border border-slate-700 bg-slate-900 text-slate-200 p-0 w-full max-w-sm backdrop:bg-slate-950/70">
+    <form id="forgotForm" class="p-6 space-y-4" novalidate>
+      <div>
+        <h2 class="text-lg font-bold text-slate-100">Reset your password</h2>
+        <p class="mt-1 text-sm text-slate-400">Enter your username and email. Whoever can reset your password will be notified and will reach out with a temporary password.</p>
+      </div>
+
+      <div>
+        <label for="forgotUsername" class="mb-1.5 block text-sm font-medium text-slate-400">Username</label>
+        <input id="forgotUsername" type="text" required autocomplete="username" spellcheck="false" autocapitalize="none"
+          class="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 px-3 text-slate-100 outline-none transition focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/20">
+      </div>
+
+      <div>
+        <label for="forgotEmail" class="mb-1.5 block text-sm font-medium text-slate-400">Email</label>
+        <input id="forgotEmail" type="email" required autocomplete="email" placeholder="you@example.com"
+          class="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 px-3 text-slate-100 outline-none transition focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/20">
+      </div>
+
+      <div id="forgotError" class="hidden rounded-lg border border-red-800 bg-red-950/40 px-3 py-2 text-sm text-red-300"></div>
+      <div id="forgotSuccess" class="hidden rounded-lg border border-emerald-800 bg-emerald-950/40 px-3 py-2 text-sm text-emerald-300"></div>
+
+      <div class="flex justify-end gap-2 pt-1">
+        <button type="button" data-close class="px-3 py-2 rounded-lg text-sm font-semibold text-slate-300 hover:bg-slate-800 transition">Cancel</button>
+        <button id="forgotSubmit" type="submit" class="px-4 py-2 rounded-lg text-sm font-semibold text-white bg-cyan-600 hover:bg-cyan-500 transition disabled:opacity-60 disabled:cursor-not-allowed">Send request</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/login.js"></script>
+</body>
+</html>

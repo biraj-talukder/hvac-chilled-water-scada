@@ -1,0 +1,117 @@
+﻿DATA_BLOCK "DB_Chillerplant"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+NON_RETAIN
+   STRUCT 
+      PlantEnable : Bool;   // Master ON
+      PlantStop : Bool;   // Master OFF
+      StartBlockReason : Int;   // START refused: 0=none, 1=both CT fans faulted, 2=both chillers unavailable.
+      ManualChillerSelect : Bool;   // Manual chiller selection mode
+      ManualCh1_Select : Bool;   // When ManualChillerSelect=TRUE, forces Ch1 on/off
+      ManualCh2_Select : Bool;   // When ManualChillerSelect=TRUE, forces Ch2 on/off
+      EStop_Active : Bool;   // Emergency stop currently engaged (status)
+      EStop_Reset : Bool;   // Operator pressed reset (command, momentary)
+      ShutdownRemaining_S : Real;   // Seconds remaining in shutdown sequence
+      UnloadRemaining_S : Real;   // Seconds remaining before lag chiller de-stages
+      LoadRemaining_S : Real;   // Seconds remaining before lag chiller stages
+      ManualIdleRemaining_S : Real;   // Countdown to auto-revert (s)
+      ScanTime_s : Real;   // OB1 scan time (s), written by FB_CoolingTowerBasin
+      Ch1_Run : Bool;   // Chiller 1 Running status
+      Ch1_Fault : Bool;   // Chiller 1 fault (latched)
+      Ch1_Loaded : Bool;   // Chiller 1 Fully Loaded
+      Ch1_kW : Real;   // Power (kW)
+      Ch1_COP : Real;   // COP value
+      Ch1_IsolValve : Bool;   // Chiller 1 Isolation Valve
+      Ch1_DischargeTemp : Real;   // Estimated condenser discharge temp (°C), trip above 60 °C sustained 15 s
+      Ch1_ProtectionReset : Bool;   // Pulse TRUE to clear a latched protection trip
+      Ch1_HighDischargeTrip : Bool;   // Diagnostic: high discharge temp trip fired
+      Ch1_LowEvapTrip : Bool;   // Diagnostic: low evap temp trip fired
+      Ch1_OverloadTrip : Bool;   // Diagnostic: overload trip fired
+      Ch1_CapacityPct : Real;   // Chiller 1 PID capacity output (0-100%)
+      Ch2_Run : Bool;   // Chiller 2 Running status
+      Ch2_Fault : Bool;   // Chiller 2 fault (latched)
+      Ch2_Loaded : Bool;   // Chiller 2 Fully Loaded
+      Ch2_kW : Real;   // Power (kW)
+      Ch2_COP : Real;   // COP value
+      Ch2_DischargeTemp : Real;   // Estimated condenser discharge temp (°C), trip above 60 °C sustained 15 s
+      Ch2_ProtectionReset : Bool;   // Pulse TRUE to clear a latched protection trip
+      Ch2_HighDischargeTrip : Bool;   // Diagnostic: high discharge temp trip fired
+      Ch2_LowEvapTrip : Bool;   // Diagnostic: low evap temp trip fired
+      Ch2_OverloadTrip : Bool;   // Diagnostic: overload trip fired
+      Ch2_CapacityPct : Real;   // Chiller 2 PID capacity output (0-100%)
+      Ch2_IsolValve : Bool;   // Chiller 2 Isolation Valve
+      CwSupply_SP : Real;   // CW Supply Setpoint (°C)
+      CwBasinLevel_pct : Real;   // CW loop tower basin level (0-100%), shared by both towers
+      CwP1_Run : Bool;   // CW Pump 1 Run
+      CwP1_Fault : Bool;   // CW Pump 1 Fault
+      CwP1_Speed : Real;   // CW Pump 1 VFD Speed 0-100%
+      CwSupplyTemp : Real;   // Condenser Water Supply Temp (°C)
+      CwReturnTemp : Real;   // Condenser Water Return Temp (°C)
+      ChwSupply_SP : Real;   // CHW Supply Setpoint (°C)
+      EffectiveChwSP : Real;   // Effective CHW setpoint (ChwSupply_SP + unoccupied setback), computed by FC_ProcessSimulator
+      ChwDeltaT : Real;   // CHW delta-T (Return - Supply), load-scaled
+      ChwP1_Run : Bool;   // CHW Pump 1 Run
+      ChwP1_Fault : Bool;   // CHW Pump 1 Fault
+      ChwP1_Speed : Real;   // VFD Speed 0-100%
+      ChwSupplyTemp : Real;   // Chilled Water Supply Temp (°C)
+      ChwReturnTemp : Real;   // Chilled Water Return Temp (°C)
+      ChwFlowRate : Real;   // Flow Rate (L/s)
+      ChwDiffPressure : Real;   // Diff Pressure (kPa)
+      CwP2_Run : Bool;   // CW Pump 2 Run
+      CwP2_Fault : Bool;   // CW Pump2 Fault
+      ChwP2_Run : Bool;   // CHW Pump 2 Run
+      ChwP2_Fault : Bool;   // CHW Pump 2 Fault
+      CT1_FanRun : Bool;   // CT Fan 1 Run
+      CT1_FanSpeed : Real;   // CT Fan 1 VFD Speed %
+      CT1_FanFault : Bool;   // CT Fan 1 fault
+      CT2_FanRun : Bool;   // CT Fan 2 Run
+      CT2_FanSpeed : Real;   // CT Fan 2 VFD Speed %
+      CT2_FanFault : Bool;   // CT Fan 2 fault
+      OutdoorWetBulb : Real;   // Outdoor Wet Bulb Temp (°C)
+      EvapRateMultiplier : Real;   // Test speed-up for basin evaporation (1.0 = normal, e.g. 20.0 = ~8s full drain under fault)
+      BasinIntakeAuto : Bool;   // Basin Auto Intake Valve
+      BasinIntakeManualOpen : Bool;   // Basin Manual Intake Valve
+      BasinIntakeValveOpen : Bool;   // Basin Intake Valve
+      BasinDrainOpen : Bool;   // Basin Drain Valve For Maintenance
+      BasinDrainRate_pctps : Real;   // Basin Drain rate pencentage/sec
+      Alm_HighChwTemp : Bool;   // CHW Temp too high
+      Alm_LowChwFlow : Bool;   // Flow too low
+      Alm_HighCwSupplyTemp : Bool;   // CW supply temperature high
+      Alm_Ch1Fault : Bool;   // Chiller 1 Fault Alarm
+      Alm_Ch2Fault : Bool;   // Chiller 2 Fault Alarm
+      Alm_Pump1Fault : Bool;   // CHW/CW Pump 1 Fault
+      Alm_Pump2Fault : Bool;   // CHW/CW Pump 2 Fault
+      Alm_CriticalBasinLevel : Bool;   // Below 10% Critical Basin Level
+      Alm_LowBasinLevel : Bool;   // Basin low level (below 20 %)
+      Alm_BasinRunDryTrip : Bool;   // Below 5% Basin Run Dry Trip plant.
+      TotalPlant_kW : Real;   // Total plant power (kW)
+      TotalPlant_kWh : Real;   // Accumulated energy (kWh)
+      TotalDemandPct : Real;   // Shared PI total demand, split across running chillers
+      PlantCOP : Real;   // Overall plant COP
+      CoolingLoad_kW : Real;   // Cooling load (kW)
+      BuildingLoad_kW : Real;   // Simulated building heat gain, operator-adjustable, drives CHW supply temp up against chiller cooling
+      BypassValve_Pos : Real;   // Bypass Valve 0-100%
+      MakeupValveFault : Bool;   // Simulated makeup float-valve failure - disables basin refill
+      DiffPress_SP : Real;   // Diff Pressure Setpoint (kPa)
+      OccupiedMode : Bool;   // Occupied/Unoccupied
+   END_STRUCT;
+
+
+BEGIN
+   CwSupply_SP := 29.0;
+   CwBasinLevel_pct := 100.0;
+   CwSupplyTemp := 32.0;
+   CwReturnTemp := 37.0;
+   ChwSupply_SP := 7.0;
+   EffectiveChwSP := 7.0;
+   ChwSupplyTemp := 12.0;
+   ChwReturnTemp := 12.0;
+   OutdoorWetBulb := 28.0;
+   EvapRateMultiplier := 1.0;
+   BasinIntakeAuto := True;
+   BasinDrainRate_pctps := 5.0;
+   BypassValve_Pos := 0.0;
+   DiffPress_SP := 150.0;
+
+END_DATA_BLOCK
+

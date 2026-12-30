@@ -1,0 +1,1654 @@
+﻿ORGANIZATION_BLOCK "Main"
+TITLE = "Main Program Sweep (Cycle)"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_TEMP 
+      TowerRequest : Bool;   // sequencer tower request; FB_CoolingTower turns it into the real fan run bits
+   END_VAR
+
+BEGIN
+	// OB1 — Main Program
+	// ============================================
+	// ─── SETPOINT LIMITS ───────────────────────
+	"FC_SetpointLimits"();
+	
+	// ─── CHILLER SEQUENCER ─────────────────────
+	"FB_ChillerSequencer_DB"(
+	                         Enable := "DB_Chillerplant".PlantEnable,
+	                         ChwSupplyTemp := "DB_Chillerplant".ChwSupplyTemp,
+	                         ChwSupply_SP := "DB_Chillerplant".ChwSupply_SP,
+	                         Ch1_Fault := "DB_Chillerplant".Ch1_Fault,
+	                         Ch2_Fault := "DB_Chillerplant".Ch2_Fault,
+	                         Ch1_Loaded := "DB_Chillerplant".Ch1_Loaded,
+	                         Ch1_Start => "DB_Chillerplant".Ch1_Run,
+	                         Ch2_Start => "DB_Chillerplant".Ch2_Run,
+	                         ChwP1_Start => "DB_Chillerplant".ChwP1_Run,
+	                         CwP1_Start => "DB_Chillerplant".CwP1_Run,
+	                         CT1_Start => #TowerRequest,
+	                         Ch1_IsolValve => "DB_Chillerplant".Ch1_IsolValve,
+	                         Ch2_IsolValve => "DB_Chillerplant".Ch2_IsolValve,
+	                         ShutdownRemaining_S => "DB_Chillerplant".ShutdownRemaining_S,
+	                         UnloadRemaining_S => "DB_Chillerplant".UnloadRemaining_S,
+	                         LoadRemaining_S => "DB_Chillerplant".LoadRemaining_S
+	);
+	
+	// ─── UNOCCUPIED SETBACK ─────────────────────
+	// Relaxes the effective setpoint so the plant doesn't chase a tight
+	// temp when no one's around to feel it. OccupiedMode=TRUE uses the
+	// setpoint as-is; unoccupied adds 3.0 °C of slack.
+	IF "DB_Chillerplant".OccupiedMode THEN
+	    "DB_Chillerplant".EffectiveChwSP := "DB_Chillerplant".ChwSupply_SP;
+	ELSE
+	    "DB_Chillerplant".EffectiveChwSP := "DB_Chillerplant".ChwSupply_SP + 3.0;
+	END_IF;
+	// ─── CHW TEMP PID (shared loop) ────────────
+	// One PI loop computes total capacity demand against the shared
+	// ChwSupplyTemp/ChwSupply_SP - both chillers draw from the same CHW
+	// loop, so a second independent PID here would see whatever error the
+	// first chiller already corrected and stay near 0%. Enabled whenever
+	// either chiller is running (not just Ch1) so the loop keeps computing
+	// demand correctly even when only Chiller 2 is running (state 6).
+	"FB_ChwTempControl_DB"(
+	                       ActualTemp := "DB_Chillerplant".ChwSupplyTemp,
+	                       Setpoint := "DB_Chillerplant".EffectiveChwSP,
+	                       Enable := "DB_Chillerplant".PlantEnable AND ("DB_Chillerplant".Ch1_Run OR "DB_Chillerplant".Ch2_Run),
+	                       RatedKW := 90.0,
+	                       ScanTime_s := "DB_Chillerplant".ScanTime_s,
+	                       BuildingLoad_kW := "DB_Chillerplant".BuildingLoad_kW,
+	                       ChillersRunning := BOOL_TO_INT("DB_Chillerplant".Ch1_Run) + BOOL_TO_INT("DB_Chillerplant".Ch2_Run),
+	                       ChillerCapacity => "DB_Chillerplant".TotalDemandPct,
+	                       TempHighAlarm => "DB_Chillerplant".Alm_HighChwTemp
+	);
+	
+	// ─── CAPACITY / POWER SPLIT ─────────────────
+	// Splits the shared PI's total demand across whichever chiller(s) are
+	// actually running: 100% to a single running chiller, 50/50 when both
+	// run (equal-size units), 0% when a chiller is off. Each chiller's kW
+	// keeps the same "capacity% of RatedKW, 5% baseline draw while running"
+	// formula FB_ChwTempControl used internally before this change.
+	IF "DB_Chillerplant".Ch1_Run AND "DB_Chillerplant".Ch2_Run THEN
+	    "DB_Chillerplant".Ch1_CapacityPct := "DB_Chillerplant".TotalDemandPct;
+	    "DB_Chillerplant".Ch2_CapacityPct := "DB_Chillerplant".TotalDemandPct;
+	ELSIF "DB_Chillerplant".Ch1_Run THEN
+	    "DB_Chillerplant".Ch1_CapacityPct := "DB_Chillerplant".TotalDemandPct;
+	    "DB_Chillerplant".Ch2_CapacityPct := 0.0;
+	ELSIF "DB_Chillerplant".Ch2_Run THEN
+	    "DB_Chillerplant".Ch1_CapacityPct := 0.0;
+	    "DB_Chillerplant".Ch2_CapacityPct := "DB_Chillerplant".TotalDemandPct;
+	ELSE
+	    "DB_Chillerplant".Ch1_CapacityPct := 0.0;
+	    "DB_Chillerplant".Ch2_CapacityPct := 0.0;
+	END_IF;
+	
+	IF "DB_Chillerplant".Ch1_Run THEN
+	    "DB_Chillerplant".Ch1_kW := ("DB_Chillerplant".Ch1_CapacityPct / 100.0) * 90.0;
+	    IF "DB_Chillerplant".Ch1_kW < (0.05 * 90.0) THEN
+	        "DB_Chillerplant".Ch1_kW := 0.05 * 90.0;
+	    END_IF;
+	ELSE
+	    "DB_Chillerplant".Ch1_kW := 0.0;
+	END_IF;
+	
+	IF "DB_Chillerplant".Ch2_Run THEN
+	    "DB_Chillerplant".Ch2_kW := ("DB_Chillerplant".Ch2_CapacityPct / 100.0) * 90.0;
+	    IF "DB_Chillerplant".Ch2_kW < (0.05 * 90.0) THEN
+	        "DB_Chillerplant".Ch2_kW := 0.05 * 90.0;
+	    END_IF;
+	ELSE
+	    "DB_Chillerplant".Ch2_kW := 0.0;
+	END_IF;
+	
+	
+	"FB_ChillerProtection_DB"(
+	                          Run := "DB_Chillerplant".Ch1_Run,
+	                          DischargeTemp := "DB_Chillerplant".Ch1_DischargeTemp,
+	                          ChwSupplyTemp := "DB_Chillerplant".ChwSupplyTemp,
+	                          CwSupplyTemp := "DB_Chillerplant".CwSupplyTemp,
+	                          ChwFlowRate := "DB_Chillerplant".ChwFlowRate,
+	                          PumpRun := "DB_Chillerplant".ChwP1_Run,
+	                          ChillerKW := "DB_Chillerplant".Ch1_kW,
+	                          RatedKW := 90.0,
+	                          ForceFault := "DB_Chillerplant".Ch1_Fault,
+	                          FaultReset := "DB_Chillerplant".Ch1_ProtectionReset,
+	                          Fault => "DB_Chillerplant".Ch1_Fault,
+	                          HighDischargeTrip => "DB_Chillerplant".Ch1_HighDischargeTrip,
+	                          LowEvapTrip => "DB_Chillerplant".Ch1_LowEvapTrip,
+	                          OverloadTrip => "DB_Chillerplant".Ch1_OverloadTrip
+	);
+	
+	"FB_ChillerProtection_DB2"(
+	                           Run := "DB_Chillerplant".Ch2_Run,
+	                           DischargeTemp := "DB_Chillerplant".Ch2_DischargeTemp,
+	                           ChwSupplyTemp := "DB_Chillerplant".ChwSupplyTemp,
+	                           CwSupplyTemp := "DB_Chillerplant".CwSupplyTemp,
+	                           ChwFlowRate := "DB_Chillerplant".ChwFlowRate,
+	                           PumpRun := "DB_Chillerplant".ChwP2_Run,
+	                           ChillerKW := "DB_Chillerplant".Ch2_kW,
+	                           RatedKW := 90.0,
+	                           ForceFault := "DB_Chillerplant".Ch2_Fault,
+	                           FaultReset := "DB_Chillerplant".Ch2_ProtectionReset,
+	                           Fault => "DB_Chillerplant".Ch2_Fault,
+	                           HighDischargeTrip => "DB_Chillerplant".Ch2_HighDischargeTrip,
+	                           LowEvapTrip => "DB_Chillerplant".Ch2_LowEvapTrip,
+	                           OverloadTrip => "DB_Chillerplant".Ch2_OverloadTrip
+	);
+	
+	IF "DB_Chillerplant".Ch1_ProtectionReset THEN
+	    "DB_Chillerplant".Ch1_ProtectionReset := FALSE;
+	END_IF;
+	IF "DB_Chillerplant".Ch2_ProtectionReset THEN
+	    "DB_Chillerplant".Ch2_ProtectionReset := FALSE;
+	END_IF;
+	
+	// ─── PUMP VFD ───────────────────────────────
+	"FB_PumpVFD_DB"(
+	                ActualDiffPress := "DB_Chillerplant".ChwDiffPressure,
+	                Setpoint_DP := "DB_Chillerplant".DiffPress_SP,
+	                Enable := "DB_Chillerplant".ChwP1_Run,
+	                PumpSpeed => "DB_Chillerplant".ChwP1_Speed
+	);
+	
+	"FB_CwPumpStage_DB"(
+	                    Enable := "DB_Chillerplant".CwP1_Run,
+	                    CoolingLoad_kW := "DB_Chillerplant".CoolingLoad_kW,
+	                    Speed => "DB_Chillerplant".CwP1_Speed
+	);
+	
+	// ─── COOLING TOWER ──────────────────────────
+	"FB_CoolingTower_DB"(
+	                     CwSupplyTemp := "DB_Chillerplant".CwSupplyTemp,
+	                     CwSupply_SP := "DB_Chillerplant".CwSupply_SP,
+	                     OutdoorWetBulb := "DB_Chillerplant".OutdoorWetBulb,
+	                     Enable := #TowerRequest,
+	                     CwLoopRunning := "DB_Chillerplant".CwP1_Run OR "DB_Chillerplant".CwP2_Run,
+	                     Fan1_Fault := "DB_Chillerplant".CT1_FanFault,
+	                     Fan2_Fault := "DB_Chillerplant".CT2_FanFault,
+	                     Fan1_Run => "DB_Chillerplant".CT1_FanRun,
+	                     Fan1_Speed => "DB_Chillerplant".CT1_FanSpeed,
+	                     Fan2_Run => "DB_Chillerplant".CT2_FanRun,
+	                     Fan2_Speed => "DB_Chillerplant".CT2_FanSpeed,
+	                     HighCwSupplyAlarm => "DB_Chillerplant".Alm_HighCwSupplyTemp
+	);
+	
+	// NOTE: this call MEASURES the OB1 scan time (ScanTime_s). FB_ChwTempControl (PI integral) and FB_EnergyMeter
+	// (kWh) integrate over it - keep this call unconditional, once per scan. The PI call above sees last scan's value.
+	"FB_CoolingTowerBasin_DB"(
+	                          CT1_FanRun := "DB_Chillerplant".CT1_FanRun,
+	                          CT1_FanSpeed := "DB_Chillerplant".CT1_FanSpeed,
+	                          CT2_FanRun := "DB_Chillerplant".CT2_FanRun,
+	                          CT2_FanSpeed := "DB_Chillerplant".CT2_FanSpeed,
+	                          MakeupValveFault := "DB_Chillerplant".MakeupValveFault,
+	                          EvapRateMultiplier := "DB_Chillerplant".EvapRateMultiplier,
+	                          BasinDrainOpen := "DB_Chillerplant".BasinDrainOpen,
+	                          BasinDrainRate_pctps := "DB_Chillerplant".BasinDrainRate_pctps,
+	                          BasinIntakeAuto := "DB_Chillerplant".BasinIntakeAuto,
+	                          BasinIntakeManualOpen := "DB_Chillerplant".BasinIntakeManualOpen,
+	                          PlantRunning := "DB_Chillerplant".Ch1_Run OR "DB_Chillerplant".Ch2_Run OR
+	                          "DB_Chillerplant".ChwP1_Run OR "DB_Chillerplant".CwP1_Run,
+	                          BasinLevel_pct => "DB_Chillerplant".CwBasinLevel_pct,
+	                          LowBasinLevel => "DB_Chillerplant".Alm_LowBasinLevel,
+	                          CriticalBasinLevel => "DB_Chillerplant".Alm_CriticalBasinLevel,
+	                          BasinRunDryTrip => "DB_Chillerplant".Alm_BasinRunDryTrip,
+	                          BasinIntakeValveOpen => "DB_Chillerplant".BasinIntakeValveOpen,
+	                          ScanTime_s => "DB_Chillerplant".ScanTime_s
+	);
+	
+	// ─── ENERGY METER ───────────────────────────
+	"FB_EnergyMeter_DB"(
+	                    Ch1_kW := "DB_Chillerplant".Ch1_kW,
+	                    Ch2_kW := "DB_Chillerplant".Ch2_kW,
+	                    FlowRate := "DB_Chillerplant".ChwFlowRate,
+	                    ChwSupplyTemp := "DB_Chillerplant".ChwSupplyTemp,
+	                    ChwReturnTemp := "DB_Chillerplant".ChwReturnTemp,
+	                    ScanTime_s := "DB_Chillerplant".ScanTime_s,
+	                    TotalPlant_kW => "DB_Chillerplant".TotalPlant_kW,
+	                    TotalPlant_kWh => "DB_Chillerplant".TotalPlant_kWh,
+	                    CoolingLoad_kW => "DB_Chillerplant".CoolingLoad_kW,
+	                    PlantCOP => "DB_Chillerplant".PlantCOP
+	);
+	
+	// ─── ALARM HANDLER ───────────────────────────
+	"FC_AlarmHandler"();
+	
+	// ─── PROCESS SIMULATOR (always last!) ───────
+	"FC_ProcessSimulator"();
+END_ORGANIZATION_BLOCK
+
+FUNCTION "FC_AlarmHandler" : Void
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+
+BEGIN
+	// ============================================
+	// FC_AlarmHandler
+	// Centralized alarm logic for the chiller plant
+	// ============================================
+	
+	// ─── LOW CHW FLOW ───────────────────────────
+	// Flow should be present whenever pump is running
+	"DB_Chillerplant".Alm_LowChwFlow :=
+	("DB_Chillerplant".ChwP1_Run OR "DB_Chillerplant".ChwP2_Run) AND
+	("DB_Chillerplant".ChwFlowRate < 10.0);
+	
+	// ─── CHILLER FAULT ALARMS ──────────────────
+	// Panel-facing alias of FB_ChillerProtection's latched fault output. Today
+	// this is a pure pass-through - Ch1_Fault / Ch2_Fault are the source of
+	// truth and are what gets logged to the event table; these aliases exist
+	// only so the operator-facing alarm panel has a tag of its own to bind to.
+	// They earn their keep the day alarm behaviour needs to diverge from the
+	// raw fault (acknowledgement, suppression, delay-on, "fault active for N
+	// seconds before alarming"). Until then, do not add logic here that isn't
+	// backed by a concrete need - and do not delete them without first moving
+	// the dashboard's Chiller 1/2 Fault alarm rows to Ch1_Fault / Ch2_Fault.
+	"DB_Chillerplant".Alm_Ch1Fault := "DB_Chillerplant".Ch1_Fault;
+	"DB_Chillerplant".Alm_Ch2Fault := "DB_Chillerplant".Ch2_Fault;
+	
+	// ---- PUMP FAULT ALARMS (split by pump number, matching failover logic) ----
+	// Aliases that combine the CHW and CW pump fault bits for a given pump
+	// number, so the operator panel (and event log) have one "Pump N Fault"
+	// tag per physical pump - one row instead of two. The raw bits
+	// (ChwP1_Fault, CwP1_Fault, etc.) remain the PLC-level source of truth
+	// that feeds this alias. Do not delete without rebinding the dashboard's
+	// pump fault rows.
+	"DB_Chillerplant".Alm_Pump1Fault :=
+	"DB_Chillerplant".ChwP1_Fault OR
+	"DB_Chillerplant".CwP1_Fault;
+	"DB_Chillerplant".Alm_Pump2Fault :=
+	"DB_Chillerplant".ChwP2_Fault OR
+	"DB_Chillerplant".CwP2_Fault;
+	
+	
+	// ─── COOLING TOWER FAULT ───────────────────
+	// No tower fault modeled in the simulator. Placeholder for future use.
+	// ─── HIGH CW SUPPLY TEMP (approaching limit) ──
+	// HighChwTemp alarm is produced by FB_ChwTempControl (shared PI loop, called in OB1)
+END_FUNCTION
+
+FUNCTION "FC_ProcessSimulator" : Void
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_TEMP 
+      TargetDiffPressure : Real;
+      CwTarget : Real;
+      ScanDt_s : Real;   // seconds since the previous scan, capped at MaxDt_s
+      RunningCount : Real;   // chillers running (1..2) for the condenser water rise
+      LoadFrac : Real;   // average loading of the running chillers 0..1
+   END_VAR
+
+   VAR CONSTANT 
+      ThermalGain_CperKWs : Real := 0.002;   // CHW supply temp change in degC per second per kW of (load - chiller kW) imbalance
+      WarmDrift_Cps : Real := 0.002;   // slow warm drift in degC per second while at/below setpoint
+      PlantOffDrift_Cps : Real := 0.01;   // warm-up rate in degC per second with no chiller running
+      MaxDt_s : Real := 1.0;   // longest time step ever integrated (scan spike / CPU stop)
+   END_VAR
+
+
+BEGIN
+	// FC_ProcessSimulator
+	
+	// ─── CHW SUPPLY TEMP ───────────────────────
+	// Thermal balance: chiller electrical kW drives cooling, BuildingLoad_kW
+	// drives warming. Equilibrium is (Ch1_kW + Ch2_kW) = BuildingLoad_kW at
+	// some T >= ChwSupply_SP. When T is at or below setpoint the chiller is
+	// treated as unloaded (no net cooling) and a small warm drift remains, so
+	// the loop settles at SP instead of crashing into the 4 °C clamp when
+	// BuildingLoad_kW is zero. The small drift also lets load push T back up
+	// when the plant is at rest.
+	// All rates are per SECOND and multiplied by the real scan time (Dt), so the response is the same at any scan rate.
+	#ScanDt_s := "DB_Chillerplant".ScanTime_s;
+	IF #ScanDt_s > #MaxDt_s THEN
+	    #ScanDt_s := #MaxDt_s;
+	END_IF;
+	
+	IF "DB_Chillerplant".Ch1_Run OR "DB_Chillerplant".Ch2_Run THEN
+	    IF "DB_Chillerplant".ChwSupplyTemp > "DB_Chillerplant".EffectiveChwSP THEN
+	        "DB_Chillerplant".ChwSupplyTemp :=
+	        "DB_Chillerplant".ChwSupplyTemp
+	        + (("DB_Chillerplant".BuildingLoad_kW - ("DB_Chillerplant".Ch1_kW + "DB_Chillerplant".Ch2_kW))
+	        * #ThermalGain_CperKWs * #ScanDt_s);
+	    ELSE
+	        "DB_Chillerplant".ChwSupplyTemp :=
+	        "DB_Chillerplant".ChwSupplyTemp
+	        + ((#WarmDrift_Cps + ("DB_Chillerplant".BuildingLoad_kW * #ThermalGain_CperKWs)) * #ScanDt_s);
+	    END_IF;
+	ELSE
+	    "DB_Chillerplant".ChwSupplyTemp := "DB_Chillerplant".ChwSupplyTemp + (#PlantOffDrift_Cps * #ScanDt_s);
+	END_IF;
+	
+	IF "DB_Chillerplant".ChwSupplyTemp < 4.0 THEN
+	    "DB_Chillerplant".ChwSupplyTemp := 4.0;
+	ELSIF "DB_Chillerplant".ChwSupplyTemp > 25.0 THEN
+	    "DB_Chillerplant".ChwSupplyTemp := 25.0;
+	END_IF;
+	
+	// ─── CHW RETURN TEMP ───────────────────────
+	// Delta-T scales linearly with combined chiller output from 0:
+	// 0 kW → 0 °C, 90 kW → 2.45 °C, 180 kW → 4.9 °C.
+	// The 1.0 °C floor that used to be here made an idle plant report
+	// ~188 kW of "cooling load" (delta-T floor × flow × 4.18), which also
+	// pinned FB_CwPumpStage at 100 % forever because CoolingLoad_kW never
+	// fell below its 120 kW step-down threshold. Removing the floor:
+	//   - idle chiller at its 5 % kW floor reads ~23 kW instead of ~206 kW
+	//   - CW pump staging can step down at low load (previously unreachable)
+	//   - mid-range CoolingLoad_kW / PlantCOP are lower than the old curve
+	//   - full-load behaviour (180 kW / 4.9 °C) is unchanged
+	// ChwP1_Run gate kept: a chiller with no circulating water should not
+	// report a delta-T at all.
+	IF "DB_Chillerplant".ChwP1_Run THEN
+	    "DB_Chillerplant".ChwDeltaT :=
+	    (("DB_Chillerplant".Ch1_kW + "DB_Chillerplant".Ch2_kW) / 180.0) * 4.9;
+	    
+	    IF "DB_Chillerplant".ChwDeltaT > 4.9 THEN
+	        "DB_Chillerplant".ChwDeltaT := 4.9;
+	    ELSIF "DB_Chillerplant".ChwDeltaT < 0.0 THEN
+	        "DB_Chillerplant".ChwDeltaT := 0.0;
+	    END_IF;
+	    
+	    "DB_Chillerplant".ChwReturnTemp := "DB_Chillerplant".ChwSupplyTemp + "DB_Chillerplant".ChwDeltaT;
+	ELSE
+	    "DB_Chillerplant".ChwDeltaT := 0.0;
+	    "DB_Chillerplant".ChwReturnTemp := "DB_Chillerplant".ChwSupplyTemp;
+	END_IF;
+	
+	// ← NEW: Clamp CHW Return Temp
+	IF "DB_Chillerplant".ChwReturnTemp > 30.0 THEN
+	    "DB_Chillerplant".ChwReturnTemp := 30.0;
+	ELSIF "DB_Chillerplant".ChwReturnTemp < 4.0 THEN
+	    "DB_Chillerplant".ChwReturnTemp := 4.0;
+	END_IF;
+	
+	// ─── CHW FLOW RATE ─────────────────────────
+	IF "DB_Chillerplant".ChwP1_Run THEN
+	    "DB_Chillerplant".ChwFlowRate := 45.0;
+	ELSE
+	    "DB_Chillerplant".ChwFlowRate := 0.0;
+	END_IF;
+	
+	// ─── CONDENSER WATER SUPPLY TEMP ───────────
+	// Tower target = approach above wet-bulb (OutdoorWetBulb + 3 °C), floored
+	// at CwSupply_SP. The floor is the chiller-side minimum entering condenser
+	// water temperature - on a cold day the tower can make CW colder than the
+	// chiller can safely run on (refrigerant migration, oil foaming, and in
+	// cold weather basin freeze), so the physics stops cooling once supply
+	// reaches the setpoint, regardless of what the fan controller is asking for.
+	// With the current fixed OutdoorWetBulb of 28 °C the approach target is
+	// 31 °C and the floor (default 29 °C) is dormant - it engages only when
+	// OutdoorWetBulb + 3 < CwSupply_SP.
+	IF "DB_Chillerplant".CT1_FanRun OR "DB_Chillerplant".CT2_FanRun THEN   // either tower fan gives heat rejection
+	    IF ("DB_Chillerplant".OutdoorWetBulb + 3.0) > "DB_Chillerplant".CwSupply_SP THEN
+	        #CwTarget := "DB_Chillerplant".OutdoorWetBulb + 3.0;
+	    ELSE
+	        #CwTarget := "DB_Chillerplant".CwSupply_SP;
+	    END_IF;
+	    "DB_Chillerplant".CwSupplyTemp := "DB_Chillerplant".CwSupplyTemp -
+	    (("DB_Chillerplant".CwSupplyTemp - #CwTarget) * 0.03);
+	ELSE
+	    "DB_Chillerplant".CwSupplyTemp := "DB_Chillerplant".CwSupplyTemp + 0.02;
+	END_IF;
+	
+	// ← NEW: Clamp CW Supply Temp
+	IF "DB_Chillerplant".CwSupplyTemp > 45.0 THEN
+	    "DB_Chillerplant".CwSupplyTemp := 45.0;
+	ELSIF "DB_Chillerplant".CwSupplyTemp < 15.0 THEN
+	    "DB_Chillerplant".CwSupplyTemp := 15.0;
+	END_IF;
+	
+	// ─── CONDENSER WATER RETURN TEMP ───────────
+	IF "DB_Chillerplant".Ch1_Run OR "DB_Chillerplant".Ch2_Run THEN
+	    // The condenser water temperature rise follows how hard the running chillers work: about 0 K unloaded,
+	    // 5 K at full load (90 kW each). At full load this equals the old fixed +5 K, so the discharge estimate
+	    // below is unchanged there and only gets lower at part load.
+	    #RunningCount := INT_TO_REAL(BOOL_TO_INT("DB_Chillerplant".Ch1_Run) + BOOL_TO_INT("DB_Chillerplant".Ch2_Run));
+	    #LoadFrac := ("DB_Chillerplant".Ch1_kW + "DB_Chillerplant".Ch2_kW) / (90.0 * #RunningCount);
+	    IF #LoadFrac > 1.0 THEN
+	        #LoadFrac := 1.0;
+	    ELSIF #LoadFrac < 0.0 THEN
+	        #LoadFrac := 0.0;
+	    END_IF;
+	    "DB_Chillerplant".CwReturnTemp := "DB_Chillerplant".CwSupplyTemp + (5.0 * #LoadFrac);
+	ELSE
+	    "DB_Chillerplant".CwReturnTemp := "DB_Chillerplant".CwSupplyTemp;
+	END_IF;
+	
+	// —— PER-CHILLER DISCHARGE TEMP (ESTIMATED) ——————————————
+	IF "DB_Chillerplant".Ch1_Run THEN
+	    "DB_Chillerplant".Ch1_DischargeTemp :=
+	    "DB_Chillerplant".CwReturnTemp + 5.0 +
+	    (("DB_Chillerplant".Ch1_kW / 90.0) * 10.0);   // 90.0 = RatedKW, matches FB_ChwTempControl
+	ELSE
+	    // Idle: discharge temp relaxes toward condenser water temp (no heat rejection happening)
+	    "DB_Chillerplant".Ch1_DischargeTemp := "DB_Chillerplant".CwReturnTemp;
+	END_IF;
+	
+	IF "DB_Chillerplant".Ch2_Run THEN
+	    "DB_Chillerplant".Ch2_DischargeTemp :=
+	    "DB_Chillerplant".CwReturnTemp + 5.0 +
+	    (("DB_Chillerplant".Ch2_kW / 90.0) * 10.0);
+	ELSE
+	    "DB_Chillerplant".Ch2_DischargeTemp := "DB_Chillerplant".CwReturnTemp;
+	END_IF;
+	
+	// Clamp to a sane physical range so a bad upstream number (e.g. a stuck
+	// CwReturnTemp clamp edge case) can't produce a runaway discharge value.
+	IF "DB_Chillerplant".Ch1_DischargeTemp > 90.0 THEN
+	    "DB_Chillerplant".Ch1_DischargeTemp := 90.0;
+	ELSIF "DB_Chillerplant".Ch1_DischargeTemp < 15.0 THEN
+	    "DB_Chillerplant".Ch1_DischargeTemp := 15.0;
+	END_IF;
+	
+	IF "DB_Chillerplant".Ch2_DischargeTemp > 90.0 THEN
+	    "DB_Chillerplant".Ch2_DischargeTemp := 90.0;
+	ELSIF "DB_Chillerplant".Ch2_DischargeTemp < 15.0 THEN
+	    "DB_Chillerplant".Ch2_DischargeTemp := 15.0;
+	END_IF;
+	
+	// ← NEW: Clamp CW Return Temp
+	IF "DB_Chillerplant".CwReturnTemp > 50.0 THEN
+	    "DB_Chillerplant".CwReturnTemp := 50.0;
+	ELSIF "DB_Chillerplant".CwReturnTemp < 15.0 THEN
+	    "DB_Chillerplant".CwReturnTemp := 15.0;
+	END_IF;
+	
+	// ─── DIFFERENTIAL PRESSURE ──────────────────
+	
+	// Calculate target pressure based on pump speed
+	#TargetDiffPressure :=
+	"DB_Chillerplant".ChwP1_Speed * 1.5;
+	
+	// Gradual pressure response
+	// 0.10 = 10% of the difference per PLC scan
+	"DB_Chillerplant".ChwDiffPressure :=
+	"DB_Chillerplant".ChwDiffPressure +
+	(
+	(#TargetDiffPressure -
+	"DB_Chillerplant".ChwDiffPressure) * 0.10
+	);
+	
+	// Prevent negative pressure
+	IF "DB_Chillerplant".ChwDiffPressure < 0.0 THEN
+	    "DB_Chillerplant".ChwDiffPressure := 0.0;
+	END_IF;
+	
+	// ─── CHILLER LOADED FLAG ───────────────────
+	"DB_Chillerplant".Ch1_Loaded := ("DB_Chillerplant".Ch1_kW >= 80.0) AND "DB_Chillerplant".Ch1_Run;
+	"DB_Chillerplant".Ch2_Loaded := ("DB_Chillerplant".Ch2_kW >= 80.0) AND "DB_Chillerplant".Ch2_Run;
+END_FUNCTION
+
+FUNCTION "FC_SetpointLimits" : Void
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+
+BEGIN
+	// ============================================
+	// FC_SetpointLimits
+	// Last line of defence for the operator setpoints
+	// ============================================
+	
+	// The SCADA gateway already rejects out-of-range values, but anything that
+	// writes the DB directly (another OPC UA client, a watch table) lands here.
+	// An out-of-range value is clamped to the nearest limit, and a non-number (NaN)
+	// falls to the lower limit. Called first in OB1, so every block only ever sees
+	// limited values.
+	// Keep these ranges identical to SETPOINT_LIMITS in server.js and SP_LIMITS in index.html.
+	
+	// CHW supply setpoint (°C)
+	IF NOT ("DB_Chillerplant".ChwSupply_SP >= 6.0) THEN
+	    "DB_Chillerplant".ChwSupply_SP := 6.0;
+	ELSIF "DB_Chillerplant".ChwSupply_SP > 15.0 THEN
+	    "DB_Chillerplant".ChwSupply_SP := 15.0;
+	END_IF;
+
+	// CW supply setpoint (°C)
+	IF NOT ("DB_Chillerplant".CwSupply_SP >= 20.0) THEN
+	    "DB_Chillerplant".CwSupply_SP := 20.0;
+	ELSIF "DB_Chillerplant".CwSupply_SP > 35.0 THEN
+	    "DB_Chillerplant".CwSupply_SP := 35.0;
+	END_IF;
+
+	// Building load (kW)
+	IF NOT ("DB_Chillerplant".BuildingLoad_kW >= 0.0) THEN
+	    "DB_Chillerplant".BuildingLoad_kW := 0.0;
+	ELSIF "DB_Chillerplant".BuildingLoad_kW > 200.0 THEN
+	    "DB_Chillerplant".BuildingLoad_kW := 200.0;
+	END_IF;
+
+	// Differential pressure setpoint (kPa)
+	IF NOT ("DB_Chillerplant".DiffPress_SP >= 50.0) THEN
+	    "DB_Chillerplant".DiffPress_SP := 50.0;
+	ELSIF "DB_Chillerplant".DiffPress_SP > 300.0 THEN
+	    "DB_Chillerplant".DiffPress_SP := 300.0;
+	END_IF;
+
+	// Wet bulb (°C)
+	IF NOT ("DB_Chillerplant".OutdoorWetBulb >= -10.0) THEN
+	    "DB_Chillerplant".OutdoorWetBulb := -10.0;
+	ELSIF "DB_Chillerplant".OutdoorWetBulb > 40.0 THEN
+	    "DB_Chillerplant".OutdoorWetBulb := 40.0;
+	END_IF;
+
+	// Evaporation rate multiplier (×)
+	IF NOT ("DB_Chillerplant".EvapRateMultiplier >= 0.0) THEN
+	    "DB_Chillerplant".EvapRateMultiplier := 0.0;
+	ELSIF "DB_Chillerplant".EvapRateMultiplier > 100.0 THEN
+	    "DB_Chillerplant".EvapRateMultiplier := 100.0;
+	END_IF;
+
+	// Basin drain rate (%/s)
+	IF NOT ("DB_Chillerplant".BasinDrainRate_pctps >= 0.0) THEN
+	    "DB_Chillerplant".BasinDrainRate_pctps := 0.0;
+	ELSIF "DB_Chillerplant".BasinDrainRate_pctps > 25.0 THEN
+	    "DB_Chillerplant".BasinDrainRate_pctps := 25.0;
+	END_IF;
+END_FUNCTION
+
+FUNCTION_BLOCK "FB_ChillerProtection"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Run : Bool;
+      DischargeTemp : Real;
+      ChwSupplyTemp : Real;
+      ChwFlowRate : Real;
+      PumpRun : Bool;
+      ChillerKW : Real;
+      RatedKW : Real;
+      CwSupplyTemp : Real;   // entering condenser water temp: overload only counts with a hot condenser
+      FaultReset : Bool;
+      ForceFault : Bool;   // Fed back from the Fault tag: a TRUE written there latches like a real trip
+   END_VAR
+
+   VAR_OUTPUT 
+      Fault : Bool;
+      HighDischargeTrip : Bool;
+      LowEvapTrip : Bool;
+      OverloadTrip : Bool;
+   END_VAR
+
+   VAR 
+      HighDischargeTimer {InstructionName := 'IEC_TIMER'; LibVersion := '1.0'; S7_SetPoint := 'False'} : IEC_TIMER;
+      LowEvapTimer {InstructionName := 'IEC_TIMER'; LibVersion := '1.0'; S7_SetPoint := 'False'} : IEC_TIMER;
+      OverloadTimer {InstructionName := 'IEC_TIMER'; LibVersion := '1.0'; S7_SetPoint := 'False'} : IEC_TIMER;
+      Latched : Bool;
+   END_VAR
+
+
+BEGIN
+	    // ============================================================
+	    // High discharge OR high condenser water. A real chiller trips on high condensing pressure when heat rejection
+	    // is lost (both tower fans faulted). The simulated CW supply clamps at 45 C and the discharge estimate stays
+	    // under 60 C at part load, so without the CwSupplyTemp term a part-loaded chiller would ride through forever.
+	    // 42 C leaves headroom: with working fans CW only reaches 42 C+ when the wet bulb slider is above about 39 C.
+	    #HighDischargeTimer.TON(
+	                            IN := (#Run AND (#DischargeTemp > 60.0 OR #CwSupplyTemp > 42.0)),
+	                            PT := T#15S
+	    );
+	    IF #HighDischargeTimer.Q THEN
+	        #HighDischargeTrip := TRUE;
+	    END_IF;
+	    
+	    #LowEvapTimer.TON(
+	                      IN := (#Run AND #ChwSupplyTemp < 5.0),
+	                      PT := T#10S
+	    );
+	    IF #LowEvapTimer.Q THEN
+	        #LowEvapTrip := TRUE;
+	    END_IF;
+	    
+	    // Overload = motor current limit. A chiller can run at 100 % capacity indefinitely; it only overloads when the lift is
+	    // high, i.e. full load AND a hot condenser (CW supply > 35 C). Full load alone never trips it.
+	    #OverloadTimer.TON(
+	                       IN := (#Run AND #ChillerKW > (0.97 * #RatedKW) AND #CwSupplyTemp > 35.0),
+	                       PT := T#30S
+	    );
+	    IF #OverloadTimer.Q THEN
+	        #OverloadTrip := TRUE;
+	    END_IF;
+	    
+	    IF #HighDischargeTrip OR #LowEvapTrip OR #OverloadTrip THEN
+	        #Latched := TRUE;
+	    END_IF;
+	    
+	    // A TRUE written to the Fault tag is fed back in here and latched like a real trip.
+	    // Sits BEFORE the reset block, so a reset pulse always wins in the same scan.
+	    IF #ForceFault THEN
+	        #Latched := TRUE;
+	    END_IF;
+
+	    IF #FaultReset THEN
+	        #Latched := FALSE;
+	        #HighDischargeTrip := FALSE;
+	        #LowEvapTrip := FALSE;
+	        #OverloadTrip := FALSE;
+	    END_IF;
+	    
+	    #Fault := #Latched;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_ChillerSequencer"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Enable : Bool;   // Master plant enable
+      ChwSupplyTemp : Real;   // Current CHW supply temp
+      ChwSupply_SP : Real;   // CHW temp setpoint
+      Ch1_Fault : Bool;   // Chiller 1 fault signal
+      Ch2_Fault : Bool;   // Chiller 2 fault signal
+      Ch1_Loaded : Bool;   // Chiller 1 fully loaded
+   END_VAR
+
+   VAR_OUTPUT 
+      Ch1_Start : Bool;   // Start command chiller 1
+      Ch2_Start : Bool;   // Start command chiller 2
+      ChwP1_Start : Bool;   // Start CHW pump 1
+      CwP1_Start : Bool;   // Start CW pump 1
+      CT1_Start : Bool;   // Start cooling tower fan 1
+      Ch1_IsolValve : Bool;   // Chiller 1 isolation valve
+      Ch2_IsolValve : Bool;   // Chiller 2 isolation valve
+      ShutdownRemaining_S : Real;
+      UnloadRemaining_S : Real;
+      LoadRemaining_S : Real;   // Stage-up countdown (seconds left on LoadTimer): Chiller 2 in State 3, Chiller 1 in State 6
+   END_VAR
+
+   VAR 
+      StartDelay {InstructionName := 'IEC_TIMER'; LibVersion := '1.0'; S7_SetPoint := 'False'} : IEC_TIMER;   // Pump to chiller delay
+      LoadTimer {InstructionName := 'IEC_TIMER'; LibVersion := '1.0'; S7_SetPoint := 'False'} : IEC_TIMER;   // Lead chiller load timer
+      ShutdownDelay {InstructionName := 'IEC_TIMER'; LibVersion := '1.0'; S7_SetPoint := 'False'} : IEC_TIMER;   // Chiller cooldown timer
+      State : Int;   // Sequencer state 0-5
+      Ch1_EffectiveFault : Bool;
+      Ch2_EffectiveFault : Bool;
+      ElapsedSec : Real;
+      WasManualMode : Bool;
+      UnloadTimer {InstructionName := 'IEC_TIMER'; LibVersion := '1.0'; S7_SetPoint := 'False'} : IEC_TIMER;
+      UnloadElapsedSec { S7_SetPoint := 'True'} : Real;
+      LoadElapsedSec : Real;
+      Ch1_Wanted : Bool;
+      Ch2_Wanted : Bool;
+      ManualIdleTimer {InstructionName := 'IEC_TIMER'; LibVersion := '1.0'; S7_SetPoint := 'False'} : IEC_TIMER;
+      ManualIdleElapsedSec { S7_SetPoint := 'True'} : Real;
+      RunDryTrip_Prev : Bool;   // last scan's Alm_BasinRunDryTrip: the trip engages the E-Stop on its rising edge only
+      FaultShutdown : Bool;   // TRUE while a shutdown caused by BOTH chillers tripping is running: it must finish, then the operator presses START again
+      StartBlockNow : Int;   // why a START would be refused right now: 0 none, 1 both tower fans faulted, 2 both chillers unavailable
+      BlockHold {InstructionName := 'IEC_TIMER'; LibVersion := '1.0'; S7_SetPoint := 'False'} : IEC_TIMER;   // holds StartBlockReason visible for 5 s
+   END_VAR
+
+
+BEGIN
+	    // StartBlockReason is a short-lived message for the dashboard: it is held for 5 s so the OPC UA subscription is
+	    // certain to see it. It lives at the top of the block so no RETURN further down can leave it stuck.
+	    #BlockHold.TON(IN := ("DB_Chillerplant".StartBlockReason <> 0),
+	                   PT := T#5S);
+	    IF #BlockHold.Q THEN
+	        "DB_Chillerplant".StartBlockReason := 0;
+	    END_IF;
+	    
+	    // —— MANUAL MODE IDLE AUTO-REVERT ——————————————————
+	    #ManualIdleTimer.TON(
+	                         IN := ("DB_Chillerplant".ManualChillerSelect
+	                         AND NOT "DB_Chillerplant".ManualCh1_Select
+	                         AND NOT "DB_Chillerplant".ManualCh2_Select),
+	                         PT := T#10S
+	    );
+	    
+	    #ManualIdleElapsedSec := DINT_TO_REAL(TIME_TO_DINT(#ManualIdleTimer.ET)) / 1000.0;
+	    IF #ManualIdleElapsedSec > 10.0 THEN
+	        "DB_Chillerplant".ManualIdleRemaining_S := 0.0;
+	    ELSE
+	        "DB_Chillerplant".ManualIdleRemaining_S := 10.0 - #ManualIdleElapsedSec;
+	    END_IF;
+	    
+	    IF #ManualIdleTimer.Q THEN
+	        "DB_Chillerplant".ManualChillerSelect := FALSE;
+	    END_IF;
+	    
+	    // ─── BASIN RUN-DRY TRIP ─────────────────────
+	    // FB_CoolingTowerBasin latches Alm_BasinRunDryTrip when the basin reaches 5 %
+	    // with the makeup intake still closed. That is a whole-plant emergency stop,
+	    // but it engages the E-Stop only ONCE, on the rising edge of the trip - so a
+	    // privileged operator can still reset the E-Stop whenever they decide to.
+	    // Protection against restarting into a dry condenser circuit is the START
+	    // INHIBIT further down, which holds until the basin is back at 10 %.
+	    IF "DB_Chillerplant".Alm_BasinRunDryTrip AND NOT #RunDryTrip_Prev THEN
+	        "DB_Chillerplant".EStop_Active := TRUE;
+	    END_IF;
+	    #RunDryTrip_Prev := "DB_Chillerplant".Alm_BasinRunDryTrip;
+	    
+	    IF "DB_Chillerplant".EStop_Reset THEN
+	        "DB_Chillerplant".EStop_Active := FALSE;
+	        "DB_Chillerplant".EStop_Reset := FALSE;
+	    END_IF;
+	    
+	    IF "DB_Chillerplant".EStop_Active THEN
+	        "DB_Chillerplant".PlantEnable := FALSE;
+	        #Ch1_Start := FALSE;
+	        #Ch2_Start := FALSE;
+	        #ChwP1_Start := FALSE;
+	        #CwP1_Start := FALSE;
+	        #CT1_Start := FALSE;
+	        #Ch1_IsolValve := FALSE;
+	        #Ch2_IsolValve := FALSE;
+	        // Pump-2 run bits are written at the very end of this block, which the RETURN below skips: without these two
+	        // lines CHW pump 2 / CW pump 2 kept showing RUNNING after every E-Stop, including the basin run-dry trip.
+	        "DB_Chillerplant".ChwP2_Run := FALSE;
+	        "DB_Chillerplant".CwP2_Run := FALSE;
+	        #State := 0;
+	        RETURN;
+	    END_IF;
+	    
+	    // ─── START INHIBIT (basin run-dry trip still latched) ───
+	    // Runs after the E-Stop block, so it applies once the E-Stop has been reset. Every start path, auto and manual,
+	    // goes through PlantEnable: forcing it FALSE and holding every output off blocks them all. EStop_Active is
+	    // deliberately left alone here - the operator may reset the E-Stop, but nothing starts until the latch clears
+	    // (basin back at 10 %), and even then the plant waits for a fresh operator START.
+	    IF "DB_Chillerplant".Alm_BasinRunDryTrip THEN
+	        "DB_Chillerplant".PlantEnable := FALSE;
+	        "DB_Chillerplant".PlantStop := FALSE;   // don't leave a stale stop request behind that fires after the inhibit lifts
+	        #Ch1_Start := FALSE;
+	        #Ch2_Start := FALSE;
+	        #ChwP1_Start := FALSE;
+	        #CwP1_Start := FALSE;
+	        #CT1_Start := FALSE;
+	        #Ch1_IsolValve := FALSE;
+	        #Ch2_IsolValve := FALSE;
+	        "DB_Chillerplant".ChwP2_Run := FALSE;
+	        "DB_Chillerplant".CwP2_Run := FALSE;
+	        #State := 0;
+	        RETURN;
+	    END_IF;
+	    
+	    // ─── START INHIBIT (no cooling tower fan / no chiller available) ───
+	    // Applies only while the plant is idle: State 0 and nothing commanded to run. A plant that is already running is
+	    // never stopped here (both towers lost: the chillers trip on discharge temperature; both chillers lost: the
+	    // fault shutdown below runs). While idle, a START is refused instead of burning a 25 s start/trip cycle, and the
+	    // reason is published in StartBlockReason so the dashboard toasts it - whoever pressed START (dashboard or PLC).
+	    #StartBlockNow := 0;
+	    IF (#State = 0) AND NOT (#Ch1_Start OR #Ch2_Start OR #ChwP1_Start OR #CwP1_Start OR #CT1_Start) THEN
+	        IF "DB_Chillerplant".CT1_FanFault AND "DB_Chillerplant".CT2_FanFault THEN
+	            #StartBlockNow := 1;   // no heat rejection
+	        ELSIF ("DB_Chillerplant".Ch1_Fault OR "DB_Chillerplant".ChwP1_Fault OR "DB_Chillerplant".CwP1_Fault)
+	            AND ("DB_Chillerplant".Ch2_Fault OR "DB_Chillerplant".ChwP2_Fault OR "DB_Chillerplant".CwP2_Fault) THEN
+	            #StartBlockNow := 2;   // both chillers latched / unavailable: reset the faults first
+	        END_IF;
+	    END_IF;
+
+	    IF #StartBlockNow <> 0 THEN
+	        IF "DB_Chillerplant".PlantEnable THEN   // a real START attempt (not just the idle condition): publish why it was refused
+	            "DB_Chillerplant".StartBlockReason := #StartBlockNow;
+	        END_IF;
+	        "DB_Chillerplant".PlantEnable := FALSE;
+	        "DB_Chillerplant".PlantStop := FALSE;
+	        #Ch1_Start := FALSE;
+	        #Ch2_Start := FALSE;
+	        #ChwP1_Start := FALSE;
+	        #CwP1_Start := FALSE;
+	        #CT1_Start := FALSE;
+	        #Ch1_IsolValve := FALSE;
+	        #Ch2_IsolValve := FALSE;
+	        "DB_Chillerplant".ChwP2_Run := FALSE;
+	        "DB_Chillerplant".CwP2_Run := FALSE;
+	        RETURN;
+	    END_IF;
+
+	    IF "DB_Chillerplant".PlantStop THEN
+	        "DB_Chillerplant".PlantEnable := FALSE;
+	        "DB_Chillerplant".PlantStop := FALSE;
+	        
+	        // Plant Stop always means "orderly shutdown". In Manual mode the sequencer never reaches
+	        // State 5 (its shutdown timer lives in the AUTO branch), so leave Manual first.
+	        "DB_Chillerplant".ManualChillerSelect := FALSE;
+	        #WasManualMode := FALSE;   // skips the manual->auto handover block further down, which would overwrite State 5
+	        
+	        // Also covers Manual started from OFF, where #State is still 0 while equipment is running.
+	        IF #State <> 0 OR #Ch1_Start OR #Ch2_Start OR #ChwP1_Start OR #CwP1_Start OR #CT1_Start THEN
+	            #State := 5;
+	        END_IF;
+	    END_IF;
+	    
+	    // ---- COMBINED FAULT CALCULATION ----
+	    #Ch1_EffectiveFault := "DB_Chillerplant".Ch1_Fault OR "DB_Chillerplant".ChwP1_Fault OR "DB_Chillerplant".CwP1_Fault;
+	    #Ch2_EffectiveFault := "DB_Chillerplant".Ch2_Fault OR "DB_Chillerplant".ChwP2_Fault OR "DB_Chillerplant".CwP2_Fault;
+	    
+	    // Entering manual mode - inherit current running equipment so nothing
+	    // bumps off just because the operator hasn't pressed a select button yet.
+	    IF "DB_Chillerplant".ManualChillerSelect AND NOT #WasManualMode THEN
+	        "DB_Chillerplant".ManualCh1_Select := "DB_Chillerplant".Ch1_Run;
+	        "DB_Chillerplant".ManualCh2_Select := "DB_Chillerplant".Ch2_Run;
+	    END_IF;
+	    
+	    IF "DB_Chillerplant".ManualChillerSelect THEN
+	        IF "DB_Chillerplant".PlantEnable AND NOT "DB_Chillerplant".EStop_Active THEN
+	            #ChwP1_Start := TRUE;
+	            #CwP1_Start := TRUE;
+	            #CT1_Start := TRUE;
+	            
+	            #Ch1_Wanted := "DB_Chillerplant".ManualCh1_Select AND NOT #Ch1_EffectiveFault;
+	            #Ch2_Wanted := "DB_Chillerplant".ManualCh2_Select AND NOT #Ch2_EffectiveFault;
+	            
+	            IF #Ch1_Wanted THEN
+	                #Ch1_Start := TRUE;
+	                #Ch1_IsolValve := TRUE;
+	            ELSE
+	                #Ch1_Start := FALSE;
+	                #Ch1_IsolValve := FALSE;
+	            END_IF;
+	            
+	            IF #Ch2_Wanted THEN
+	                #Ch2_Start := TRUE;
+	                #Ch2_IsolValve := TRUE;
+	            ELSE
+	                #Ch2_Start := FALSE;
+	                #Ch2_IsolValve := FALSE;
+	            END_IF;
+	            
+	            // ---- MANUAL CANNOT COOL: HAND BACK TO AUTO ----
+	            // Manual only honours the operator's selection. When no selected chiller can run (every selected one is
+	            // faulted, or both chillers are faulted whatever the selection), manual staging has nothing left to run,
+	            // so it drops back to AUTO - the same way it already does when nothing is selected for 10 s.
+	            // Both chillers lost -> the same orderly fault shutdown as AUTO. Otherwise go straight to the state that
+	            // matches the healthy chiller. #WasManualMode is cleared so the manual->auto handover below does not
+	            // overwrite the State chosen here.
+	            IF (#Ch1_EffectiveFault AND #Ch2_EffectiveFault)
+	                OR (NOT #Ch1_Wanted AND NOT #Ch2_Wanted
+	                    AND ("DB_Chillerplant".ManualCh1_Select OR "DB_Chillerplant".ManualCh2_Select)) THEN
+	                "DB_Chillerplant".ManualChillerSelect := FALSE;
+	                #WasManualMode := FALSE;
+	                IF #Ch1_EffectiveFault AND #Ch2_EffectiveFault THEN
+	                    "DB_Chillerplant".PlantEnable := FALSE;   // ends in OFF and needs a fresh START, like the AUTO fault shutdown
+	                    #FaultShutdown := TRUE;
+	                    #State := 5;
+	                ELSIF #Ch1_EffectiveFault THEN
+	                    #State := 6;   // Chiller 2 carries the plant
+	                ELSE
+	                    #State := 3;   // Chiller 1 carries the plant
+	                END_IF;
+	            END_IF;
+	            
+	            // A faulted chiller cannot stay selected. Still in manual here, so at least one selected chiller can run:
+	            // drop the selection of any faulted one. It then does not restart by itself when the fault is reset - the
+	            // operator has to select it again - and it can never show as selected while faulted.
+	            IF "DB_Chillerplant".ManualChillerSelect THEN
+	                IF #Ch1_EffectiveFault THEN
+	                    "DB_Chillerplant".ManualCh1_Select := FALSE;
+	                END_IF;
+	                IF #Ch2_EffectiveFault THEN
+	                    "DB_Chillerplant".ManualCh2_Select := FALSE;
+	                END_IF;
+	            END_IF;
+	        END_IF;
+	    END_IF;
+	    
+	    IF NOT "DB_Chillerplant".ManualChillerSelect THEN
+	        "DB_Chillerplant".ManualCh1_Select := FALSE;
+	        "DB_Chillerplant".ManualCh2_Select := FALSE;
+	    END_IF;
+	    
+	    IF NOT "DB_Chillerplant".ManualChillerSelect AND #WasManualMode THEN
+	        IF #Ch1_Wanted AND #Ch2_Wanted THEN
+	            #State := 4;
+	        ELSIF #Ch1_Wanted THEN
+	            #State := 3;
+	        ELSIF #Ch2_Wanted THEN
+	            #State := 6;
+	        ELSE
+	            #State := 5;
+	        END_IF;
+	    END_IF;
+	    #WasManualMode := "DB_Chillerplant".ManualChillerSelect;
+	    
+	    IF #State <> 5 THEN
+	        #ShutdownRemaining_S := 0.0;
+	        #FaultShutdown := FALSE;
+	    END_IF;
+	    IF #State <> 4 THEN
+	        #UnloadRemaining_S := 0.0;
+	    END_IF;
+	    IF #State <> 3 AND #State <> 6 THEN
+	        #LoadRemaining_S := 0.0;
+	    END_IF;
+	    
+	    IF NOT "DB_Chillerplant".ManualChillerSelect THEN
+	        
+	        IF #State = 0 THEN
+	            #Ch1_Start := FALSE;
+	            #Ch2_Start := FALSE;
+	            #ChwP1_Start := FALSE;
+	            #CwP1_Start := FALSE;
+	            #CT1_Start := FALSE;
+	            #Ch1_IsolValve := FALSE;
+	            #Ch2_IsolValve := FALSE;
+	            #StartDelay.TON(IN := FALSE,
+	                            PT := T#5S);
+	            #LoadTimer.TON(IN := FALSE,
+	                           PT := T#15S);
+	            #ShutdownDelay.TON(IN := FALSE,
+	                               PT := T#20S);
+	            
+	            IF #Enable THEN
+	                #State := 1;
+	            END_IF;
+	            
+	        ELSIF #State = 1 THEN
+	            #ChwP1_Start := TRUE;
+	            #CwP1_Start := TRUE;
+	            #CT1_Start := TRUE;
+	            #Ch1_IsolValve := TRUE;
+	            #StartDelay.TON(IN := TRUE,
+	                            PT := T#5S);
+	            
+	            IF NOT #Enable THEN
+	                #StartDelay.TON(IN := FALSE,
+	                                PT := T#5S);
+	                #State := 5;
+	            ELSIF #StartDelay.Q THEN
+	                #State := 2;
+	            END_IF;
+	            
+	        ELSIF #State = 2 THEN
+	            #Ch1_Start := TRUE;
+	            
+	            IF NOT #Enable THEN
+	                #State := 5;
+	            ELSIF #Ch1_EffectiveFault THEN
+	                #Ch1_Start := FALSE;
+	                #Ch1_IsolValve := FALSE;
+	                #Ch2_IsolValve := TRUE;
+	                #Ch2_Start := TRUE;
+	                #State := 6;   // Chiller 1 failed during start-up: Chiller 2 carries the plant alone
+	            ELSIF #Ch1_Start THEN
+	                #State := 3;
+	            END_IF;
+	            
+	        ELSIF #State = 3 THEN
+	            IF NOT #Ch1_EffectiveFault THEN
+	                #Ch1_Start := TRUE;
+	                #Ch1_IsolValve := TRUE;
+	            END_IF;
+	            
+	            // Stage-up delay 15 s: deliberately well inside the 30 s overload trip in FB_ChillerProtection, so a big
+	            // load step brings Chiller 2 in (and halves Chiller 1) long before Chiller 1 could trip on overload.
+	            #LoadTimer.TON(IN := (#Ch1_Loaded AND NOT #Ch2_EffectiveFault),
+	                           PT := T#15S);
+	            #LoadElapsedSec := DINT_TO_REAL(TIME_TO_DINT(#LoadTimer.ET)) / 1000.0;
+	            IF #LoadElapsedSec > 15.0 THEN
+	                #LoadRemaining_S := 0.0;
+	            ELSE
+	                #LoadRemaining_S := 15.0 - #LoadElapsedSec;
+	            END_IF;
+	            #UnloadTimer.TON(IN := FALSE,
+	                             PT := T#45S);
+	            
+	            IF NOT #Enable THEN
+	                #State := 5;
+	            ELSIF #Ch1_EffectiveFault AND #Ch2_EffectiveFault THEN
+	                // both chillers lost: orderly shutdown (no E-Stop). PlantEnable is cleared so the plant
+	                // ends in OFF and needs a fresh START - clearing the faults must NOT cancel the shutdown.
+	                "DB_Chillerplant".PlantEnable := FALSE;
+	                #FaultShutdown := TRUE;
+	                #State := 5;
+	            ELSIF #Ch1_EffectiveFault AND NOT #Ch2_EffectiveFault THEN
+	                #Ch1_Start := FALSE;
+	                #Ch1_IsolValve := FALSE;
+	                #Ch2_IsolValve := TRUE;
+	                #Ch2_Start := TRUE;
+	                #State := 4;
+	            ELSIF #LoadTimer.Q THEN
+	                #State := 4;
+	            END_IF;
+	            
+	        ELSIF #State = 4 THEN
+	            // State 4 can now be entered from State 3 (Chiller 1 was running) or from State 6 (Chiller 2 was running),
+	            // so command Chiller 1 explicitly instead of relying on the value left over from State 3.
+	            IF NOT #Ch1_EffectiveFault THEN
+	                #Ch1_Start := TRUE;
+	                #Ch1_IsolValve := TRUE;
+	            END_IF;
+	            #Ch2_IsolValve := TRUE;
+	            #Ch2_Start := TRUE;
+	            #LoadTimer.TON(IN := FALSE,
+	                           PT := T#15S);   // keep the stage-up timer reset for the next State 3 / State 6 entry
+	            
+	            #UnloadTimer.TON(IN := ("DB_Chillerplant".TotalDemandPct < 40.0),
+	                             PT := T#45S);
+	            
+	            #UnloadElapsedSec := DINT_TO_REAL(TIME_TO_DINT(#UnloadTimer.ET)) / 1000.0;
+	            IF #UnloadElapsedSec > 45.0 THEN
+	                #UnloadRemaining_S := 0.0;
+	            ELSE
+	                #UnloadRemaining_S := 45.0 - #UnloadElapsedSec;
+	            END_IF;
+	            
+	            IF NOT #Enable THEN
+	                #State := 5;
+	            ELSIF #Ch2_EffectiveFault THEN
+	                #Ch2_Start := FALSE;
+	                #Ch2_IsolValve := FALSE;
+	                #State := 3;
+	            ELSIF #Ch1_EffectiveFault AND NOT #Ch2_EffectiveFault THEN
+	                #Ch1_Start := FALSE;
+	                #Ch1_IsolValve := FALSE;
+	                #State := 6;                 // fall through to "Ch2 only"
+	            ELSIF #UnloadTimer.Q THEN
+	                #Ch2_Start := FALSE;
+	                #Ch2_IsolValve := FALSE;
+	                #State := 3;
+	            END_IF;
+	            
+	        ELSIF #State = 6 THEN
+	            IF NOT #Ch2_EffectiveFault THEN
+	                #Ch2_Start := TRUE;
+	                #Ch2_IsolValve := TRUE;
+	            END_IF;
+	            #Ch1_Start := FALSE;
+	            #Ch1_IsolValve := FALSE;
+	            #ChwP1_Start := TRUE;
+	            #CwP1_Start := TRUE;
+	            #CT1_Start := TRUE;
+	            
+	            // Stage-up delay 15 s, mirror of State 3: Chiller 2 is carrying the plant alone (Chiller 1 faulted, or
+	            // Chiller 2 was running when manual staging was handed back to AUTO). Once Chiller 2 is fully loaded and
+	            // Chiller 1 is available, bring Chiller 1 in.
+	            #LoadTimer.TON(IN := ("DB_Chillerplant".Ch2_Loaded AND NOT #Ch1_EffectiveFault),
+	                           PT := T#15S);
+	            #LoadElapsedSec := DINT_TO_REAL(TIME_TO_DINT(#LoadTimer.ET)) / 1000.0;
+	            IF #LoadElapsedSec > 15.0 THEN
+	                #LoadRemaining_S := 0.0;
+	            ELSE
+	                #LoadRemaining_S := 15.0 - #LoadElapsedSec;
+	            END_IF;
+	            
+	            IF NOT #Enable THEN
+	                #State := 5;
+	            ELSIF #Ch2_EffectiveFault AND #Ch1_EffectiveFault THEN
+	                // both chillers lost: orderly shutdown (no E-Stop). PlantEnable is cleared so the plant
+	                // ends in OFF and needs a fresh START - clearing the faults must NOT cancel the shutdown.
+	                "DB_Chillerplant".PlantEnable := FALSE;
+	                #FaultShutdown := TRUE;
+	                #State := 5;
+	            ELSIF #Ch2_EffectiveFault AND NOT #Ch1_EffectiveFault THEN
+	                #Ch2_Start := FALSE;
+	                #Ch2_IsolValve := FALSE;
+	                #State := 3;                 // fall through to "Ch1 only"
+	            ELSIF #LoadTimer.Q THEN
+	                #State := 4;                 // Chiller 2 fully loaded and Chiller 1 available: stage Chiller 1 in
+	            END_IF;
+	            
+	        ELSIF #State = 5 THEN
+	            #Ch1_Start := FALSE;
+	            #Ch2_Start := FALSE;
+	            #ShutdownDelay.TON(IN := TRUE,
+	                               PT := T#20S);
+	            #ElapsedSec := DINT_TO_REAL(TIME_TO_DINT(#ShutdownDelay.ET)) / 1000.0;
+	            IF #ElapsedSec > 20.0 THEN
+	                #ShutdownRemaining_S := 0.0;
+	            ELSE
+	                #ShutdownRemaining_S := 20.0 - #ElapsedSec;
+	            END_IF;
+	            
+	            IF #FaultShutdown THEN
+	                "DB_Chillerplant".PlantEnable := FALSE;   // a START pressed while the fault shutdown runs is ignored
+	            END_IF;
+	            
+	            IF #ShutdownDelay.Q THEN
+	                #ChwP1_Start := FALSE;
+	                #CwP1_Start := FALSE;
+	                #CT1_Start := FALSE;
+	                #Ch1_IsolValve := FALSE;
+	                #Ch2_IsolValve := FALSE;
+	                #FaultShutdown := FALSE;
+	                #State := 0;
+	            END_IF;
+	            
+	            IF #Enable AND NOT (#Ch1_EffectiveFault AND #Ch2_EffectiveFault) AND NOT #FaultShutdown THEN
+	                #ShutdownDelay.TON(IN := FALSE,
+	                                   PT := T#20S);
+	                #State := 1;
+	            END_IF;
+	            
+	        ELSE
+	            #State := 0;
+	        END_IF;
+	        
+	    END_IF;
+	    
+	    "DB_Chillerplant".ChwP2_Run := "DB_Chillerplant".Ch2_Run;
+	    "DB_Chillerplant".CwP2_Run := "DB_Chillerplant".Ch2_Run;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_ChwTempControl"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR_INPUT 
+      ActualTemp : Real;   // CHW supply temp
+      Setpoint : Real;   // Target temp 7.0°C
+      Enable : Bool;   // Enable PID
+      RatedKW : Real := 90.0;
+      ScanTime_s : Real;   // measured OB1 scan time in seconds (DB_Chillerplant.ScanTime_s, measured in FB_CoolingTowerBasin)
+      BuildingLoad_kW : Real;   // measured cooling load - feed-forward so a big load step is met at once
+      ChillersRunning : Int;   // chillers running (0..2): the feed-forward is the load per running chiller
+   END_VAR
+
+   VAR_OUTPUT 
+      ChillerCapacity : Real;   // 0-100% output
+      TempHighAlarm : Bool;   // Temp too hig
+      TempLowAlarm : Bool;   // Temp too low
+      ChillerKW : Real;
+   END_VAR
+
+   VAR 
+      Error : Real;   // SP - PV error
+      Integral : Real;   // Integral accumulator
+      Output : Real;   // Raw PID output
+      Kp : Real;   // Proportional gain
+      Ti : Real;   // Integral time
+      Cycle : Real;   // Scan cycle seconds
+      LoadFF : Real;   // load feed-forward in % of one chiller (before the PI trim)
+      Ramped : Real;   // capacity after the soft-loading rate limit
+      HighTempTimer {InstructionName := 'IEC_TIMER'; LibVersion := '1.0'; S7_SetPoint := 'False'} : IEC_TIMER;   // High CHW temp on-delay
+   END_VAR
+
+   VAR CONSTANT 
+      RampUp_pctps : Real := 1.5;   // soft loading: capacity may rise at most this many % per second (0 to 100 % in about 67 s)
+      RampDown_pctps : Real := 10.0;   // unloading is much faster
+   END_VAR
+
+
+BEGIN
+	// FB_ChwTempControl
+	// PI Controller for CHW Supply Temperature
+	#Kp := 12.0;   // %/degC - more aggressive; with the load feed-forward the PI only trims
+	#Ti := 60.0;   // seconds - integral gain is 1/Ti
+	#Cycle := #ScanTime_s;   // real elapsed time, not an assumed 1 s: the integral advances at Error/Ti per SECOND at any scan rate
+	
+	IF #Enable THEN
+	    // Error: positive = temp above setpoint
+	    #Error := #ActualTemp - #Setpoint;
+	    
+	    // Load feed-forward: the share of the measured load each running chiller must carry. Meets a big load step
+	    // immediately; the PI below only trims the remaining difference (baseline draw, mismatch, temp above SP).
+	    IF (#ChillersRunning > 0) AND (#RatedKW > 0.0) THEN
+	        #LoadFF := (#BuildingLoad_kW / (#RatedKW * INT_TO_REAL(#ChillersRunning))) * 100.0;
+	    ELSE
+	        #LoadFF := 0.0;
+	    END_IF;
+	    IF #LoadFF > 100.0 THEN
+	        #LoadFF := 100.0;
+	    ELSIF #LoadFF < 0.0 THEN
+	        #LoadFF := 0.0;
+	    END_IF;
+
+	    // Integral (trim only) with anti-windup: not integrated while the output is already saturated in the
+	    // direction the error pushes, and limited to +/-30 %.
+	    IF NOT (((#LoadFF + (#Kp * #Error) + #Integral) >= 100.0 AND #Error > 0.0)
+	         OR ((#LoadFF + (#Kp * #Error) + #Integral) <= 0.0 AND #Error < 0.0)) THEN
+	        #Integral := #Integral + (#Error * #Cycle / #Ti);
+	    END_IF;
+	    IF #Integral > 30.0 THEN
+	        #Integral := 30.0;
+	    ELSIF #Integral < -30.0 THEN
+	        #Integral := -30.0;
+	    END_IF;
+
+	    // Output = feed-forward + proportional + integral trim
+	    #Output := #LoadFF + (#Kp * #Error) + #Integral;
+	    
+	    // Clamp 0-100%
+	    IF #Output > 100.0 THEN
+	        #ChillerCapacity := 100.0;
+	    ELSIF #Output < 0.0 THEN
+	        #ChillerCapacity := 0.0;
+	    ELSE
+	        #ChillerCapacity := #Output;
+	    END_IF;
+	    
+	    // Soft loading: a real chiller will not jump to full capacity - compressor/vane loading is rate limited, so a big
+	    // building-load step is met over about a minute and the CHW supply temp rises meanwhile (High CHW Temp alarm).
+	    // Small steps ramp in a few seconds and never get near the alarm.
+	    IF #ChillerCapacity > #Ramped THEN
+	        #Ramped := #Ramped + (#RampUp_pctps * #Cycle);
+	        IF #Ramped > #ChillerCapacity THEN
+	            #Ramped := #ChillerCapacity;
+	        END_IF;
+	    ELSE
+	        #Ramped := #Ramped - (#RampDown_pctps * #Cycle);
+	        IF #Ramped < #ChillerCapacity THEN
+	            #Ramped := #ChillerCapacity;
+	        END_IF;
+	    END_IF;
+	    #ChillerCapacity := #Ramped;
+	    
+	    IF #Enable THEN
+	        #ChillerKW := (#ChillerCapacity / 100.0) * #RatedKW;
+	        IF #ChillerKW < (0.05 * #RatedKW) THEN
+	            #ChillerKW := 0.05 * #RatedKW;   // ~5% baseline draw while running
+	        END_IF;
+	    ELSE
+	        #ChillerKW := 0.0;
+	    END_IF;
+	    // Alarms
+	    // High temp: must stay above SP + 3.0 for 30 s to raise; once raised it holds until the temp falls below SP + 2.5
+	    #HighTempTimer.TON(IN := (#ActualTemp > #Setpoint + 3.0) OR (#TempHighAlarm AND (#ActualTemp > #Setpoint + 2.5)),
+	                       PT := T#30S);
+	    #TempHighAlarm := #HighTempTimer.Q;
+	    #TempLowAlarm := (#ActualTemp < #Setpoint - 2.0);
+	    
+	ELSE
+	    #Error := 0.0;
+	    #Integral := 0.0;
+	    #Output := 0.0;
+	    #LoadFF := 0.0;
+	    #Ramped := 0.0;
+	    #ChillerCapacity := 0.0;
+	    #HighTempTimer.TON(IN := FALSE,
+	                       PT := T#30S);
+	    #TempHighAlarm := FALSE;
+	    #TempLowAlarm := FALSE;
+	END_IF;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_CoolingTower"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR_INPUT
+      CwSupplyTemp : Real;   // CW supply temp
+      CwSupply_SP : Real;   // CW supply setpoint - the fans work to hold the supply temp at this value
+      OutdoorWetBulb : Real;   // Outdoor wet bulb (information only: the fan demand follows CwSupplyTemp vs CwSupply_SP)
+      Enable : Bool;   // Tower request from the sequencer
+      CwLoopRunning : Bool;   // a CW pump is running - the high CW supply alarm is only meaningful then
+      Fan1_Fault : Bool;   // Tower 1 fan drive fault - a field input: the drive latches it, the PLC only reacts
+      Fan2_Fault : Bool;   // Tower 2 fan drive fault
+   END_VAR
+
+   VAR_OUTPUT
+      Fan1_Run : Bool;   // Fan 1 actually running (request AND not faulted)
+      Fan1_Speed : Real;   // Fan 1 VFD speed %
+      Fan2_Run : Bool;   // Fan 2 running: stage 2, or lead when tower 1 is faulted
+      Fan2_Speed : Real;
+      HighCwSupplyAlarm : Bool;   // CW supply > SP + 5 K for 60 s (clears below SP + 4 K); alarm only, no trip
+   END_VAR
+
+   VAR
+      Approach : Real;   // Supply - WetBulb (information only)
+      RequiredSpeed : Real;   // Common fan demand 20..100 %
+      HighCwTimer {InstructionName := 'IEC_TIMER'; LibVersion := '1.0'; S7_SetPoint := 'False'} : IEC_TIMER;   // 60 s on-delay
+   END_VAR
+
+   VAR CONSTANT 
+      HighCwOffset_K : Real := 5.0;   // alarm above CwSupply_SP + this (the fans are at 100 % demand at exactly this point)
+      HighCwHyst_K : Real := 1.0;   // alarm clears below CwSupply_SP + offset - this
+   END_VAR
+
+
+BEGIN
+	    // ============================================
+	    // FB_CoolingTower
+	    // Fan demand follows how far the CW supply temp is ABOVE its setpoint: 20 % at/below SP, rising to 100 % at
+	    // SP + 5 K. A hotter day (higher wet bulb) lifts the supply temp, so the fans work harder, as in a real plant.
+	    //   one tower         - that fan runs at the demand (20..100 %)
+	    //   both healthy      - tower 1 works alone up to a demand of 90 %; only then tower 2 stages on (off below 70 %)
+	    //                       both fans share ONE common speed: demand/2 up to 90 % (same airflow as one fan at the
+	    //                       demand, so no jump at the changeover), then ramping to 100 % each at full demand
+	    //   tower 1 fault     - tower 1 stops, tower 2 takes over as lead alone (0..100 %)
+	    //   tower 2 fault     - tower 2 unavailable, tower 1 carries the duty alone
+	    //   both faulted      - no fans: heat rejection is lost, CW temps climb and the chillers trip on discharge temp
+	    // A fault clearing returns that tower to service automatically (the drive was reset locally).
+	    // ============================================
+
+	    #Approach := #CwSupplyTemp - #OutdoorWetBulb;
+
+	    IF #Enable AND ((NOT #Fan1_Fault) OR (NOT #Fan2_Fault)) THEN
+	        #RequiredSpeed := 20.0 + ((#CwSupplyTemp - #CwSupply_SP) / 5.0) * 80.0;
+
+	        IF #RequiredSpeed > 100.0 THEN
+	            #RequiredSpeed := 100.0;
+	        ELSIF #RequiredSpeed < 20.0 THEN
+	            #RequiredSpeed := 20.0;
+	        END_IF;
+
+	        IF (NOT #Fan1_Fault) AND (NOT #Fan2_Fault) THEN
+	            #Fan1_Run := TRUE;
+
+	            IF NOT #Fan2_Run AND #RequiredSpeed >= 90.0 THEN
+	                #Fan2_Run := TRUE;
+	            ELSIF #Fan2_Run AND #RequiredSpeed < 70.0 THEN
+	                #Fan2_Run := FALSE;
+	            END_IF;
+
+	            IF #Fan2_Run THEN
+	                IF #RequiredSpeed <= 90.0 THEN
+	                    #Fan1_Speed := #RequiredSpeed / 2.0;
+	                ELSE
+	                    #Fan1_Speed := 45.0 + (#RequiredSpeed - 90.0) * 5.5;
+	                END_IF;
+	                IF #Fan1_Speed < 20.0 THEN
+	                    #Fan1_Speed := 20.0;
+	                ELSIF #Fan1_Speed > 100.0 THEN
+	                    #Fan1_Speed := 100.0;
+	                END_IF;
+	                #Fan2_Speed := #Fan1_Speed;
+	            ELSE
+	                #Fan1_Speed := #RequiredSpeed;
+	                #Fan2_Speed := 0.0;
+	            END_IF;
+	        ELSIF NOT #Fan1_Fault THEN
+	            // tower 2 faulted: tower 1 alone
+	            #Fan1_Run := TRUE;
+	            #Fan1_Speed := #RequiredSpeed;
+	            #Fan2_Run := FALSE;
+	            #Fan2_Speed := 0.0;
+	        ELSE
+	            // tower 1 faulted: tower 2 takes over as lead
+	            #Fan1_Run := FALSE;
+	            #Fan1_Speed := 0.0;
+	            #Fan2_Run := TRUE;
+	            #Fan2_Speed := #RequiredSpeed;
+	        END_IF;
+	    ELSE
+	        // not requested, or both towers faulted
+	        #Fan1_Run := FALSE;
+	        #Fan1_Speed := 0.0;
+	        #Fan2_Run := FALSE;
+	        #Fan2_Speed := 0.0;
+	    END_IF;
+
+	    // ============================================
+	    // HIGH CW SUPPLY TEMP ALARM (alarm only - the chiller high-discharge trip stays the last line of defence)
+	    // Raised when the CW supply stays more than 5 K above its setpoint for 60 s while a CW pump runs, i.e. the fans
+	    // are already at full demand (or lost) and still cannot hold the setpoint. Clears 1 K lower to avoid chatter.
+	    // ============================================
+	    #HighCwTimer.TON(IN := #CwLoopRunning AND ((#CwSupplyTemp > (#CwSupply_SP + #HighCwOffset_K))
+	                                            OR (#HighCwSupplyAlarm AND (#CwSupplyTemp > (#CwSupply_SP + #HighCwOffset_K - #HighCwHyst_K)))),
+	                     PT := T#60S);
+	    #HighCwSupplyAlarm := #HighCwTimer.Q;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_CoolingTowerBasin"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      CT1_FanRun : Bool;
+      CT1_FanSpeed : Real;
+      CT2_FanRun : Bool;
+      CT2_FanSpeed : Real;
+      MakeupValveFault : Bool;   // Simulates a stuck/failed float valve - disables refill
+      EvapRateMultiplier : Real := 1.0;
+      BasinIntakeAuto : Bool;
+      BasinIntakeManualOpen : Bool;
+      BasinDrainOpen : Bool;   // Drain valve command from the dashboard (maintenance / fault test)
+      BasinDrainRate_pctps : Real := 5.0;   // Basin level lost in % per SECOND while the drain valve is open
+      PlantRunning : Bool;   // Any chiller / CHW pump / CW pump running - run-dry trip only matters then
+   END_VAR
+
+   VAR_OUTPUT 
+      BasinLevel_pct : Real;
+      LowBasinLevel : Bool;   // Level < 20 %  (alarm)
+      BasinIntakeValveOpen : Bool;   // Actual makeup valve state
+      BasinRunDryTrip : Bool;   // Latched: level <= 5 % while running with the intake closed or the drain open -> plant E-Stop
+      CriticalBasinLevel : Bool;   // Level < 10 %  (critical alarm / RUN DRY WARNING - open the intake, or close the drain valve)
+      ScanTime_s : Real;   // measured time since the previous call = OB1 scan time (diagnostic)
+   END_VAR
+
+   VAR 
+      Level : LReal := 100.0;   // Persists across scans; starts full
+      Primed : Bool;   // FALSE until the first call has stored a time stamp
+      TickLast : DInt;   // system time (ms) at the previous call
+   END_VAR
+
+   VAR_TEMP 
+      TickNow : DInt;
+      StepMs : DInt;
+      StepSec : LReal;
+   END_VAR
+
+   VAR CONSTANT 
+      EvapPerFan_pctps : Real := 0.1;   // basin loss in % per SECOND per tower fan at 100 % speed (x EvapRateMultiplier)
+      EvapIdle_pctps : Real := 0.01;   // basin loss in % per second with both fans stopped (x EvapRateMultiplier)
+      Refill_pctps : Real := 0.5;   // makeup refill in % per second while the intake valve is open
+      MaxStep_ms : DInt := 5000;   // longest time step ever integrated (CPU stop, stalled scan)
+   END_VAR
+
+
+BEGIN
+	    // ============================================
+	    // FB_CoolingTowerBasin
+	    // Models the shared CW loop's tower basin: evaporation loss scales with
+	    // combined fan airflow, a float-valve makeup refill keeps it topped up
+	    // under normal operation. One basin for both towers, matching how
+	    // CoolingLoad_kW/FB_CwPumpStage already treat the CW side as one
+	    // shared circuit rather than two independent loops.
+	    // ============================================
+	    
+	    // ─── SCAN TIME ──────────────────────────────
+	    // All rates are in % per SECOND (constants EvapPerFan_pctps, EvapIdle_pctps, Refill_pctps) and are multiplied
+	    // by the REAL time since the previous call, so the basin behaves the same whatever the OB1 cycle time is. The first call after a download or STOP->RUN only stores
+	    // the time stamp (StepSec = 0).
+	    #TickNow := TIME_TO_DINT(TIME_TCK());
+	    IF #Primed THEN
+	        #StepMs := #TickNow - #TickLast;
+	        IF #StepMs < 0 THEN
+	            #StepMs := 0;   // the ms counter wrapped (about every 24.8 days): skip this one step
+	        END_IF;
+	    ELSE
+	        #StepMs := 0;
+	        #Primed := TRUE;
+	    END_IF;
+	    #TickLast := #TickNow;
+	    IF #StepMs > #MaxStep_ms THEN
+	        #StepMs := #MaxStep_ms;
+	    END_IF;
+	    #StepSec := DINT_TO_LREAL(#StepMs) / 1000.0;
+	    #ScanTime_s := LREAL_TO_REAL(#StepSec);
+	    
+	    // ─── EVAPORATION LOSS ───────────────────────
+	    // EvapRateMultiplier scales only the loss side, so refill still behaves
+	    // like a real float valve at its own fixed rate - a higher multiplier
+	    // speeds up testing without secretly changing how fast a real basin
+	    // would recover once the fault is cleared.
+	    IF #CT1_FanRun OR #CT2_FanRun THEN
+	        #Level := #Level -
+	        (REAL_TO_LREAL(#EvapPerFan_pctps * (#CT1_FanSpeed / 100.0) * #EvapRateMultiplier) * #StepSec) -
+	        (REAL_TO_LREAL(#EvapPerFan_pctps * (#CT2_FanSpeed / 100.0) * #EvapRateMultiplier) * #StepSec);
+	    ELSE
+	        #Level := #Level - (REAL_TO_LREAL(#EvapIdle_pctps * #EvapRateMultiplier) * #StepSec);
+	    END_IF;
+	    
+	    // ─── DRAIN VALVE ────────────────────────────
+	    // Simple on/off drain: while open the basin loses BasinDrainRate_pctps per second, on top of evaporation.
+	    IF #BasinDrainOpen THEN
+	        #Level := #Level - (REAL_TO_LREAL(#BasinDrainRate_pctps) * #StepSec);
+	    END_IF;
+	    
+	    // ─── INTAKE VALVE COMMAND ─────────────────────
+	    // Auto: normal float-valve behaviour opens below 90% / closes at 100%.
+	    // MakeupValveFault is a stuck/failed valve, so it keeps the valve shut in
+	    // BOTH modes: no mode can bypass a valve fault. There is NO automatic
+	    // emergency open: below 10 % the operator gets the RUN DRY WARNING, and if
+	    // the intake is still closed when the level reaches 5 % the run-dry trip
+	    // below stops the plant. The fault has to be cleared before the valve can open.
+	    // Manual: operator's own command is used as-is, but only while the valve is healthy.
+	    IF #BasinIntakeAuto THEN
+	        IF #MakeupValveFault THEN
+	            #BasinIntakeValveOpen := FALSE;
+	        ELSIF #BasinIntakeValveOpen AND #Level >= 100.0 THEN
+	            #BasinIntakeValveOpen := FALSE;
+	        ELSIF NOT #BasinIntakeValveOpen AND #Level < 90.0 THEN
+	            #BasinIntakeValveOpen := TRUE;
+	        END_IF;
+	    ELSE
+	        #BasinIntakeValveOpen := #BasinIntakeManualOpen AND NOT #MakeupValveFault;
+	    END_IF;
+	    
+	    // ─── MAKEUP WATER ──────────────────────────────
+	    // Refill happens whenever the valve is actually open - single source
+	    // of truth regardless of which path (auto/manual/emergency) opened it.
+	    IF #BasinIntakeValveOpen AND #Level < 100.0 THEN
+	        #Level := #Level + (REAL_TO_LREAL(#Refill_pctps) * #StepSec);
+	    END_IF;
+	    
+	    IF #Level > 100.0 THEN
+	        #Level := 100.0;
+	    ELSIF #Level < 0.0 THEN
+	        #Level := 0.0;
+	    END_IF;
+	    
+	    #BasinLevel_pct := LREAL_TO_REAL(#Level);
+	    
+	    // ─── LOW LEVEL ALARM / CRITICAL LEVEL / RUN-DRY TRIP ───────────
+	    // < 20 %  : low-level alarm (unchanged)
+	    // < 10 %  : critical alarm = RUN DRY WARNING, operator must open the intake
+	    // <= 5 %  : if the intake is still closed and the plant is running, latch the
+	    //           run-dry trip. The sequencer turns that into an E-Stop (all pumps
+	    //           and chillers stop). The latch clears once the level is back at 10 %.
+	    #LowBasinLevel := (#Level < 20.0);
+	    #CriticalBasinLevel := (#Level < 10.0);
+	    
+	    // An open drain valve counts like a closed intake: the makeup refill cannot keep up, so the basin still runs dry.
+	    IF #PlantRunning AND (#Level <= 5.0) AND ((NOT #BasinIntakeValveOpen) OR #BasinDrainOpen) THEN
+	        #BasinRunDryTrip := TRUE;
+	    ELSIF #Level >= 10.0 THEN
+	        #BasinRunDryTrip := FALSE;
+	    END_IF;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_CwPumpStage"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Enable : Bool;
+      CoolingLoad_kW : Real;
+   END_VAR
+
+   VAR_OUTPUT 
+      Speed : Real;
+   END_VAR
+
+
+BEGIN
+	    // ============================================
+	    // FB_CwPumpStage
+	    // CW Pump 2-speed staging based on cooling load, with hysteresis
+	    // ============================================
+	    
+	    IF #Enable THEN
+	        IF #Speed = 65.0 AND #CoolingLoad_kW > 150.0 THEN
+	            #Speed := 100.0;
+	        ELSIF #Speed = 100.0 AND #CoolingLoad_kW < 120.0 THEN
+	            #Speed := 65.0;
+	        ELSIF #Speed <> 65.0 AND #Speed <> 100.0 THEN
+	            #Speed := 65.0;
+	        END_IF;
+	    ELSE
+	        #Speed := 0.0;
+	    END_IF;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_EnergyMeter"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Ch1_kW : Real;   // Chiller 1 power (we're using PID % as proxy)
+      Ch2_kW : Real;   // Chiller 2 power
+      FlowRate : Real;   // CHW flow rate (L/s)
+      ChwSupplyTemp : Real;   // Supply temp
+      ChwReturnTemp : Real;   // Return temp
+      ScanTime_s : Real;   // measured OB1 scan time in seconds (DB_Chillerplant.ScanTime_s, measured in FB_CoolingTowerBasin)
+   END_VAR
+
+   VAR_OUTPUT 
+      TotalPlant_kW : Real;   // Total instantaneous power
+      TotalPlant_kWh : Real;   // Accumulated energy
+      CoolingLoad_kW : Real;   // Calculated cooling load
+      PlantCOP : Real;   // Overall plant COP
+   END_VAR
+
+   VAR 
+      ChwP_kW : Real;   // Fixed pump power
+      CwP_kW : Real;   // Fixed CW pump power
+      CT_kW : Real;   // Fixed tower fan power
+      DeltaT : Real;   // Return - Supply
+      CycleTime : Real;   // Scan time in seconds
+   END_VAR
+
+
+BEGIN
+	// ============================================
+	// FB_EnergyMeter
+	// Calculates plant power, energy, COP, cooling load
+	// ============================================
+	
+	#ChwP_kW := 15.0;
+	#CwP_kW := 11.0;
+	#CT_kW := 7.5;
+	#CycleTime := #ScanTime_s;   // real elapsed time: kWh = kW x hours, whatever the scan rate
+	
+	// Total instantaneous power (kW) - pump/fan baseline only counts while
+	// the CHW loop is actually flowing; FlowRate is 0 whenever ChwP1_Run is
+	// FALSE (see FC_ProcessSimulator), so this is a reliable "plant is
+	// running" proxy without adding new FB inputs.
+	IF #FlowRate > 0.0 THEN
+	    #TotalPlant_kW := #Ch1_kW + #Ch2_kW + #ChwP_kW + #CwP_kW + #CT_kW;
+	ELSE
+	    #TotalPlant_kW := #Ch1_kW + #Ch2_kW;
+	END_IF;
+	
+	// Cooling load: Q = flow(L/s) x 4.18(kJ/kg.K) x deltaT(K)
+	#DeltaT := #ChwReturnTemp - #ChwSupplyTemp;
+	IF #DeltaT < 0.0 THEN
+	    #DeltaT := 0.0;
+	END_IF;
+	#CoolingLoad_kW := #FlowRate * 4.18 * #DeltaT;
+	
+	// Accumulate energy (kWh) — integrate over time
+	#TotalPlant_kWh := #TotalPlant_kWh + (#TotalPlant_kW * #CycleTime / 3600.0);
+	
+	// Plant COP = cooling output / electrical input
+	IF #TotalPlant_kW > 0.5 THEN
+	    #PlantCOP := #CoolingLoad_kW / #TotalPlant_kW;
+	ELSE
+	    #PlantCOP := 0.0;
+	END_IF;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_PumpVFD"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR_INPUT 
+      ActualDiffPress : Real;   // Measured DP (kPa)
+      Setpoint_DP : Real;   // DP setpoint (kPa)
+      Enable : Bool;   // Pump running enable
+   END_VAR
+
+   VAR_OUTPUT 
+      PumpSpeed : Real;   // 0-100% VFD speed
+   END_VAR
+
+   VAR 
+      Error : Real;   // SP - PV
+      Kp : Real;   // Gain
+   END_VAR
+
+
+BEGIN
+	    // FB_PumpVFD
+	    // Differential Pressure -> Pump VFD Speed
+	    
+	    #Kp := 0.10;
+	    
+	    IF #Enable THEN
+	        
+	        // Calculate pressure error
+	        #Error := #Setpoint_DP - #ActualDiffPress;
+	        
+	        // Feedforward + proportional correction
+	        // Current simulator: Pressure = Speed * 1.5
+	        #PumpSpeed := (#Setpoint_DP / 1.5) + (#Error * #Kp);
+	        
+	        // Clamp speed between 30% and 100%
+	        IF #PumpSpeed > 100.0 THEN
+	            #PumpSpeed := 100.0;
+	        ELSIF #PumpSpeed < 30.0 THEN
+	            #PumpSpeed := 30.0;
+	        END_IF;
+	        
+	    ELSE
+	        #PumpSpeed := 0.0;
+	    END_IF;
+END_FUNCTION_BLOCK
